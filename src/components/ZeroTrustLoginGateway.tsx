@@ -25,11 +25,13 @@ import {
   AlertTriangle,
   Cpu,
   Layers,
-  Database
+  Database,
+  Mail
 } from 'lucide-react';
 import { User, AuthSession, UserApprovalStatus, MfaPendingChallenge } from '../types.ts';
 import { MfaVerificationCard } from './MfaVerificationCard.tsx';
 import { MfaEnrollmentPanel, MfaEnrollmentPayload } from './MfaEnrollmentPanel.tsx';
+import { getGmailAccessToken } from '../utils/gmailMfaDelivery.ts';
 import { useTheme } from '../context/ThemeContext.tsx';
 
 interface ZeroTrustLoginGatewayProps {
@@ -66,7 +68,14 @@ export const ZeroTrustLoginGateway: React.FC<ZeroTrustLoginGatewayProps> = ({
   const [registerRole, setRegisterRole] = useState<'Developer' | 'Guest'>('Developer');
   const [registerDept, setRegisterDept] = useState('Platform Engineering');
   const [registerRisk, setRegisterRisk] = useState(20);
+  const [registerEmail, setRegisterEmail] = useState('');
   const [registerJustification, setRegisterJustification] = useState('');
+  const [emailAssocStatus, setEmailAssocStatus] = useState<{
+    requested?: boolean;
+    verificationEmailSent?: boolean;
+    deliveryError?: string;
+    provider?: string;
+  } | null>(null);
 
   // Dedicated Password & Username Change Request state
   const [credentialTabMode, setCredentialTabMode] = useState<'password' | 'username'>('password');
@@ -287,22 +296,29 @@ export const ZeroTrustLoginGateway: React.FC<ZeroTrustLoginGatewayProps> = ({
 
       // Case 4: Multi-Factor Authentication Challenge Triggered
       if (data.mfaRequired) {
-        onAddTerminalLog?.('info', `[MFA CHALLENGE] Password accepted for ${cleanUser}. Recovery-code or TOTP verification required.`);
+        onAddTerminalLog?.('info', `[MFA CHALLENGE] Password accepted for ${cleanUser}. Factor-2 verification required.`);
         setMfaChallenge({
           mfaSessionId: data.mfaSessionId || data.mfaChallengeId,
-          username: cleanUser,
+          username: data.user?.username || cleanUser,
           user: data.user,
           enrollmentRequired: Boolean(data.enrollmentRequired),
-          phoneMasked: data.phoneMasked || '+1 (555) •••-4829',
-          emailMasked: data.emailMasked || `${cleanUser.toLowerCase()}@corp.internal`,
+          phoneMasked: data.phoneMasked,
+          emailMasked: data.emailMasked ?? undefined,
+          emailMfaAvailable: Boolean(data.emailMfaAvailable),
+          emailMfaUnavailableReason: data.emailMfaUnavailableReason,
+          totpAvailable: Boolean(data.totpAvailable),
+          totpEnrolled: Boolean(data.totpEnrolled ?? data.totpAvailable),
+          adminSecretConfigured: data.adminSecretConfigured,
+          providerStatus: data.providerStatus,
           methods: data.methods || ['backup_code', 'authenticator'],
-          preferredMethod: data.preferredMethod || (data.enrollmentRequired ? 'backup_code' : undefined),
+          preferredMethod: data.preferredMethod || (data.emailMfaAvailable ? 'email_otp' : data.enrollmentRequired ? 'backup_code' : 'authenticator'),
           recoveryCodesRemaining: data.recoveryCodesRemaining,
           serverTime: data.serverTime,
           stepSeconds: data.stepSeconds || 30,
           clockOffsetSeconds: effectiveDriftSeconds,
           attemptsLeft: data.attemptsLeft ?? 5,
-          expiresInSeconds: 300
+          expiresInSeconds: 300,
+          message: data.message
         });
         return;
       }
@@ -350,21 +366,28 @@ export const ZeroTrustLoginGateway: React.FC<ZeroTrustLoginGatewayProps> = ({
     setErrorMsg(null);
 
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const transientToken = getGmailAccessToken();
+      if (transientToken) {
+        headers['X-Gmail-Access-Token'] = transientToken;
+      }
       const res = await fetch('/api/register', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           username: clean,
           password: registerPassword,
           role: registerRole,
           base_risk_score: registerRisk,
           department: registerDept,
+          authEmail: registerEmail.trim() || undefined,
           requestJustification: registerJustification || 'New self-service account registration'
         })
       });
 
       const data = await res.json();
       if (res.ok && data.success) {
+        setEmailAssocStatus(data.emailAssociation || null);
         if (data.mfaEnrollment) {
           setRegisteredEnrollment({
             username: clean,
@@ -766,11 +789,27 @@ export const ZeroTrustLoginGateway: React.FC<ZeroTrustLoginGatewayProps> = ({
             </div>
           </div>
 
+          {emailAssocStatus?.requested && (
+            <div className={`p-3 rounded-xl border text-xs ${
+              emailAssocStatus.verificationEmailSent
+                ? isLight
+                  ? 'bg-blue-50 border-blue-200 text-blue-900'
+                  : 'bg-blue-950/35 border-blue-500/35 text-blue-200'
+                : isLight
+                ? 'bg-amber-50 border-amber-200 text-amber-900'
+                : 'bg-amber-950/35 border-amber-500/35 text-amber-200'
+            }`}>
+              {emailAssocStatus.verificationEmailSent
+                ? 'Ownership verification link dispatched to your provided email. Email MFA activates only after you click the verification link AND a SecOps Administrator approves the association.'
+                : `Email association request recorded (${emailAssocStatus.deliveryError || 'pending verification email dispatch'}). Email MFA activates only after ownership verification and Admin approval.`}
+            </div>
+          )}
+
           {registeredEnrollment && (
             <MfaEnrollmentPanel
               enrollment={registeredEnrollment}
-              title={`Step 1: Save Recovery Codes for [${registeredEnrollment.username || pendingUser.username}]`}
-              subtitle="Save these 8 single-use recovery codes on your laptop to sign in without a phone, or optionally pair an Authenticator app."
+              title={`One-Time Recovery Codes for [${registeredEnrollment.username || pendingUser.username}]`}
+              subtitle="Store these 8 single-use codes offline now. Recovery codes are hashed on the server and are never emailed or shown again."
             />
           )}
 
@@ -784,6 +823,7 @@ export const ZeroTrustLoginGateway: React.FC<ZeroTrustLoginGatewayProps> = ({
                 pendingPasswordRef.current = null;
                 setPendingUser(null);
                 setRegisteredEnrollment(null);
+                setEmailAssocStatus(null);
               }}
               className={`font-medium hover:underline cursor-pointer ${isLight ? 'text-slate-600 hover:text-slate-900' : 'text-slate-400 hover:text-white'}`}
             >
@@ -1197,6 +1237,26 @@ export const ZeroTrustLoginGateway: React.FC<ZeroTrustLoginGatewayProps> = ({
                     onChange={(e) => setRegisterDept(e.target.value)}
                     placeholder="e.g. Edge Core Engineering"
                     className={`w-full px-3 py-2 border rounded-lg focus:outline-none focus:border-emerald-500 ${
+                      isLight
+                        ? 'bg-slate-50 border-slate-300 text-slate-900 placeholder-slate-400'
+                        : 'bg-slate-950 border-slate-800 text-white placeholder-slate-500'
+                    }`}
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className={`block font-medium mb-1 ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
+                    <span className="inline-flex items-center gap-1.5">
+                      <Mail className="w-3.5 h-3.5 text-blue-500" />
+                      <span>Authentication Email (Optional)</span>
+                    </span>
+                  </label>
+                  <input
+                    type="email"
+                    value={registerEmail}
+                    onChange={(e) => setRegisterEmail(e.target.value)}
+                    placeholder="you@domain.com — optional (requires ownership link + Admin approval)"
+                    className={`w-full px-3 py-2 border rounded-lg focus:outline-none focus:border-emerald-500 font-mono ${
                       isLight
                         ? 'bg-slate-50 border-slate-300 text-slate-900 placeholder-slate-400'
                         : 'bg-slate-950 border-slate-800 text-white placeholder-slate-500'

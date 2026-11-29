@@ -13,6 +13,21 @@ export const verificationController = {
     const target = functionName || req.params.functionName || req.path;
     const payloadStr = typeof payload === 'string' ? payload : JSON.stringify(payload);
 
+    const sessionEpoch = req.session?.revocation_epoch;
+    const adminSessionId = req.adminSessionId || req.header('X-Admin-Session-ID')?.trim();
+
+    const preEpoch = verificationService.verifySessionEpochContext({ token, sessionEpoch, adminSessionId });
+    if (!preEpoch.valid) {
+      return res.status(401).json({
+        success: false,
+        revoked: true,
+        errorCode: preEpoch.errorCode || 'ADMIN_SESSION_REVOKED',
+        error: preEpoch.error || 'Session revoked by global panic epoch.',
+        currentEpoch: preEpoch.currentEpoch,
+        traceId: req.traceId
+      });
+    }
+
     // Execute full 15-step serverless verification pipeline
     const result = verificationService.execute15StepPipeline({
       requestId: req.traceId || `req_${Date.now()}`,
@@ -20,6 +35,8 @@ export const verificationController = {
       payloadStr,
       user,
       token,
+      sessionEpoch,
+      adminSessionId,
       timerStart,
       ipAddress: req.ip || req.socket.remoteAddress
     });
@@ -28,6 +45,18 @@ export const verificationController = {
     Object.entries(result.telemetryHeaders).forEach(([key, val]) => {
       res.setHeader(key, val);
     });
+
+    const postEpoch = verificationService.verifySessionEpochContext({ token, sessionEpoch, adminSessionId });
+    if (!postEpoch.valid) {
+      return res.status(401).json({
+        success: false,
+        revoked: true,
+        errorCode: postEpoch.errorCode || 'ADMIN_SESSION_REVOKED',
+        error: postEpoch.error || 'Session revoked prior to execution commit.',
+        currentEpoch: postEpoch.currentEpoch,
+        traceId: req.traceId
+      });
+    }
 
     if (result.decision === 'DENY') {
       return res.status(403).json({

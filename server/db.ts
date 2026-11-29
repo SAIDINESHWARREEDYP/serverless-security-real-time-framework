@@ -25,11 +25,20 @@ export interface User {
   status: UserApprovalStatus;
   department?: string;
   email?: string;
+  auth_email?: string | null;
+  auth_email_verified?: boolean;
+  auth_email_approved?: boolean;
+  auth_email_approved_at?: string | null;
+  auth_email_approved_by?: string | null;
+  auth_email_approval_expires_at?: string | null;
+  auth_email_renewal_requested_at?: string | null;
   phone?: string;
   mfa_enabled?: boolean;
   mfa_enrolled?: boolean;
+  totp_enrolled?: boolean;
   mfa_secret?: string;
   mfa_backup_codes?: string[];
+  mfa_backup_codes_expires_at?: string | null;
   last_totp_step?: number;
   created_at?: string;
   createdAt?: string;
@@ -259,6 +268,7 @@ export class PersistentSecurityDatabase {
 
   private initDatabase() {
     this.sqlite.exec('PRAGMA foreign_keys = ON;');
+    this.sqlite.exec('PRAGMA busy_timeout = 5000;');
 
     // 1. Establish migration version tracking table
     this.sqlite.exec(`
@@ -409,6 +419,62 @@ export class PersistentSecurityDatabase {
       for (const row of missingBackupUsers) {
         updateBackupStmt.run(JSON.stringify(makeRecoveryHashes(8)), row.id);
       }
+
+      // Idempotently bind designated admin email (saidineshreddyp255@gmail.com) strictly to secops_admin
+      try {
+        const adminRow = this.sqlite
+          .prepare("SELECT id, username, auth_email FROM users WHERE LOWER(username) = 'secops_admin' LIMIT 1")
+          .get() as { id: string; username: string; auth_email: string | null } | undefined;
+
+        if (adminRow) {
+          const existingConfig = this.sqlite
+            .prepare("SELECT id, configured_email FROM admin_email_config WHERE id = 'primary' LIMIT 1")
+            .get() as { id: string; configured_email: string } | undefined;
+
+          if (!existingConfig) {
+            const nowIso = new Date().toISOString();
+            this.sqlite
+              .prepare(
+                `INSERT INTO admin_email_config (
+                  id, admin_user_id, admin_username, configured_email, ownership_verified, verified_at, updated_by_id, updated_by_username, updated_at
+                ) VALUES ('primary', ?, ?, 'saidineshreddyp255@gmail.com', 0, NULL, ?, ?, ?)`
+              )
+              .run(adminRow.id, adminRow.username, adminRow.id, adminRow.username, nowIso);
+          }
+
+          if (!adminRow.auth_email) {
+            this.sqlite
+              .prepare("UPDATE users SET auth_email = 'saidineshreddyp255@gmail.com' WHERE id = ? AND (auth_email IS NULL OR trim(auth_email) = '')")
+              .run(adminRow.id);
+          }
+        }
+      } catch {
+        // Ignore if upgrading legacy DB before 0005 applies
+      }
+
+      // Backfill 21-day email permission expiration for existing approved non-admin users without disrupting admins
+      try {
+        const rowsNeedingExpiry = this.sqlite
+          .prepare(
+            `SELECT id, auth_email_approved_at FROM users
+             WHERE auth_email_approved = 1
+               AND auth_email_approval_expires_at IS NULL
+               AND LOWER(role) NOT IN ('admin', 'super administrator', 'security administrator')`
+          )
+          .all() as Array<{ id: string; auth_email_approved_at: string | null }>;
+
+        const updExpiryStmt = this.sqlite.prepare(
+          'UPDATE users SET auth_email_approval_expires_at = ? WHERE id = ?'
+        );
+        const twentyOneDaysMs = 21 * 24 * 60 * 60 * 1000;
+        for (const r of rowsNeedingExpiry) {
+          const baseMs = r.auth_email_approved_at ? Date.parse(r.auth_email_approved_at) : NaN;
+          const anchorMs = Number.isFinite(baseMs) ? baseMs : Date.now();
+          updExpiryStmt.run(new Date(anchorMs + twentyOneDaysMs).toISOString(), r.id);
+        }
+      } catch {
+        // Ignore if upgrading legacy DB before 0007 applies
+      }
     };
 
     bootstrapSeedColumns();
@@ -521,6 +587,18 @@ export class PersistentSecurityDatabase {
    */
   public reset(): void {
     const tables = [
+      'honeypot_events',
+      'admin_security_audit',
+      'break_glass_requests',
+      'admin_trusted_devices',
+      'admin_do_sessions',
+      'admin_perimeter_config',
+      'totp_enrollment_challenges',
+      'email_delivery_records',
+      'email_mfa_challenges',
+      'email_ownership_challenges',
+      'email_association_requests',
+      'admin_email_config',
       'mfa_challenges',
       'password_change_requests',
       'username_change_requests',
@@ -575,11 +653,20 @@ export class PersistentSecurityDatabase {
       status: r.status,
       department: r.department,
       email: r.email,
+      auth_email: r.auth_email || null,
+      auth_email_verified: Boolean(r.auth_email_verified),
+      auth_email_approved: Boolean(r.auth_email_approved),
+      auth_email_approved_at: r.auth_email_approved_at || null,
+      auth_email_approved_by: r.auth_email_approved_by || null,
+      auth_email_approval_expires_at: r.auth_email_approval_expires_at || null,
+      auth_email_renewal_requested_at: r.auth_email_renewal_requested_at || null,
       phone: r.phone,
       mfa_enabled: Boolean(r.mfa_enabled),
       mfa_enrolled: Boolean(r.mfa_enrolled),
+      totp_enrolled: Boolean(r.totp_enrolled || (typeof r.last_totp_step === 'number' && r.last_totp_step > 0)),
       mfa_secret: r.mfa_secret,
       mfa_backup_codes: r.mfa_backup_codes ? JSON.parse(r.mfa_backup_codes) : [],
+      mfa_backup_codes_expires_at: r.mfa_backup_codes_expires_at || null,
       last_totp_step: r.last_totp_step || 0,
       createdAt: r.created_at,
       approvedAt: r.approved_at,
@@ -605,11 +692,20 @@ export class PersistentSecurityDatabase {
       status: row.status,
       department: row.department,
       email: row.email,
+      auth_email: row.auth_email || null,
+      auth_email_verified: Boolean(row.auth_email_verified),
+      auth_email_approved: Boolean(row.auth_email_approved),
+      auth_email_approved_at: row.auth_email_approved_at || null,
+      auth_email_approved_by: row.auth_email_approved_by || null,
+      auth_email_approval_expires_at: row.auth_email_approval_expires_at || null,
+      auth_email_renewal_requested_at: row.auth_email_renewal_requested_at || null,
       phone: row.phone,
       mfa_enabled: Boolean(row.mfa_enabled),
       mfa_enrolled: Boolean(row.mfa_enrolled),
+      totp_enrolled: Boolean(row.totp_enrolled || (typeof row.last_totp_step === 'number' && row.last_totp_step > 0)),
       mfa_secret: row.mfa_secret,
       mfa_backup_codes: row.mfa_backup_codes ? JSON.parse(row.mfa_backup_codes) : [],
+      mfa_backup_codes_expires_at: row.mfa_backup_codes_expires_at || null,
       last_totp_step: row.last_totp_step || 0,
       createdAt: row.created_at,
       approvedAt: row.approved_at,

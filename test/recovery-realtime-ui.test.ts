@@ -126,6 +126,14 @@ function installMinimalDomShim() {
       return false;
     }
 
+    get nodeValue(): string | null {
+      return this.nodeType === 3 || this.nodeType === 8 ? this._text : null;
+    }
+    set nodeValue(v: any) {
+      if (this.nodeType === 3 || this.nodeType === 8) {
+        this._text = v === null || v === undefined ? '' : String(v);
+      }
+    }
     get textContent(): string {
       if (this.nodeType === 3 || this.nodeType === 8) return this._text;
       return this.childNodes.map((c) => c.textContent).join('');
@@ -197,6 +205,9 @@ function installMinimalDomShim() {
     _value = '';
     _checked = false;
     disabled = false;
+    selected = false;
+    defaultSelected = false;
+    selectedIndex = 0;
     type = '';
     oninput: any = null;
     onchange: any = null;
@@ -210,6 +221,18 @@ function installMinimalDomShim() {
 
     get children() {
       return this.childNodes.filter((c): c is MiniElement => c.nodeType === 1);
+    }
+
+    get options() {
+      const collect = (node: MiniElement): MiniElement[] => {
+        const res: MiniElement[] = [];
+        for (const ch of node.children) {
+          if (ch.tagName === 'OPTION') res.push(ch);
+          else res.push(...collect(ch));
+        }
+        return res;
+      };
+      return collect(this);
     }
 
     get className() {
@@ -290,16 +313,28 @@ function installMinimalDomShim() {
       }
     }
     click() {
+      if (this.tagName === 'INPUT' && this.type === 'checkbox') {
+        this._checked = !this._checked;
+      }
       this.dispatchEvent(new MiniEvent('click', { bubbles: true, cancelable: true }));
     }
 
     querySelectorAll(selector: string): MiniElement[] {
       const results: MiniElement[] = [];
+      const attrMatch = selector.match(/^([a-zA-Z0-9_-]*)\[([a-zA-Z0-9_-]+)(?:=["']([^"']*)["'])?\]$/);
       const tag = selector.toLowerCase();
       const visit = (node: MiniNode) => {
         for (const c of node.childNodes) {
           if (c instanceof MiniElement) {
-            if (c.tagName.toLowerCase() === tag) results.push(c);
+            if (attrMatch) {
+              const [, reqTag, attrName, attrVal] = attrMatch;
+              const tagOk = !reqTag || c.tagName.toLowerCase() === reqTag.toLowerCase();
+              const val = c.getAttribute(attrName);
+              const attrOk = attrVal !== undefined ? val === attrVal : val !== null;
+              if (tagOk && attrOk) results.push(c);
+            } else if (c.tagName.toLowerCase() === tag) {
+              results.push(c);
+            }
             visit(c);
           }
         }
@@ -362,8 +397,31 @@ function installMinimalDomShim() {
   class MiniSVGElement extends MiniElement {}
 
   const doc = new MiniDocument();
+  (doc as any).defaultView = globalThis;
   (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
   (globalThis as any).window = globalThis;
+  if (!(globalThis as any).addEventListener) (globalThis as any).addEventListener = () => {};
+  if (!(globalThis as any).removeEventListener) (globalThis as any).removeEventListener = () => {};
+  if (!(globalThis as any).dispatchEvent) (globalThis as any).dispatchEvent = () => true;
+  if (!(globalThis as any).matchMedia) {
+    (globalThis as any).matchMedia = (q: string) => ({
+      matches: false,
+      media: q,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {}
+    });
+  }
+  if (!(globalThis as any).requestAnimationFrame) {
+    (globalThis as any).requestAnimationFrame = (cb: Function) => setTimeout(() => cb(Date.now()), 16);
+  }
+  if (!(globalThis as any).cancelAnimationFrame) {
+    (globalThis as any).cancelAnimationFrame = (id: any) => clearTimeout(id);
+  }
+  if (!(globalThis as any).getComputedStyle) {
+    (globalThis as any).getComputedStyle = () => ({ getPropertyValue: () => '' });
+  }
   (globalThis as any).document = doc;
   (globalThis as any).Document = MiniDocument;
   (globalThis as any).Node = MiniNode;
@@ -452,9 +510,18 @@ async function runTests() {
   const { createRoot } = await import('react-dom/client');
   const { MfaVerificationCard } = await import('../src/components/MfaVerificationCard.tsx');
   const { AuthModal } = await import('../src/components/AuthModal.tsx');
+  const { SidebarNavigation } = await import('../src/components/SidebarNavigation.tsx');
   const { useRealtimeMonitor } = await import('../src/hooks/useRealtimeMonitor.ts');
   const { ThemeProvider } = await import('../src/context/ThemeContext.tsx');
   const { ThreatHeatmap, buildHeatmapModel } = await import('../src/components/ThreatHeatmap.tsx');
+  const { UserDatabaseModal } = await import('../src/components/UserDatabaseModal.tsx');
+  const { EmailMfaVerification } = await import('../src/components/EmailMfaVerification.tsx');
+  const { PersonalEmailMfaCard } = await import('../src/components/PersonalEmailMfaCard.tsx');
+  const {
+    AuthenticatorQrComponent,
+    parseTotpQrPayload,
+    computeBrowserTotpCode
+  } = await import('../src/components/AuthenticatorQrComponent.tsx');
 
   const app = express();
   app.use(express.json({ limit: '1mb' }));
@@ -485,7 +552,7 @@ async function runTests() {
     const prodRo = new DatabaseSync(prodPath, { readOnly: true });
     try {
       const migs = prodRo.prepare('SELECT version FROM schema_migrations ORDER BY version ASC').all() as { version: string }[];
-      assert.strictEqual(migs.length, 4, 'Production SQLite must have migrations 0001-0004 applied');
+      assert.ok(migs.length >= 4, 'Production SQLite must have baseline migrations 0001-0004 applied');
       const usrCount = (prodRo.prepare('SELECT COUNT(*) as c FROM users').get() as any).c;
       assert.ok(Number(usrCount) >= 1, 'Production SQLite must have existing users intact');
     } finally {
@@ -788,6 +855,7 @@ async function runTests() {
 
     const uiUname = `UiMfaTester_${Date.now()}`;
     const uiPwd = `StrongUiPwd_${Date.now()}!`;
+    const uiEmail = `uimfa_${Date.now()}@example.com`;
     userRepository.create({
       username: uiUname,
       password: uiPwd,
@@ -795,11 +863,20 @@ async function runTests() {
       base_risk_score: 12,
       status: 'APPROVED'
     });
+    const uiCreated = userRepository.findByUsername(uiUname)!;
+    // Mark user's individual email as verified & admin-approved so Email MFA option is active for this user only
+    db.prepare(
+      'UPDATE users SET auth_email = ?, auth_email_verified = 1, auth_email_approved = 1 WHERE id = ?'
+    )
+      .bind(uiEmail, uiCreated.id)
+      .run();
+
     const uiLoginJson: any = await (await originalFetch(`${baseUrl}/api/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: uiUname, password: uiPwd })
     })).json();
+    assert.strictEqual(uiLoginJson.emailMfaAvailable, true, 'User with verified + approved email must have emailMfaAvailable');
 
     const mountContainer = doc.createElement('div');
     doc.body.appendChild(mountContainer);
@@ -809,14 +886,19 @@ async function runTests() {
       mfaSessionId: uiLoginJson.mfaChallengeId,
       username: uiUname,
       user: uiLoginJson.user,
-      methods: ['backup_code', 'authenticator'] as ('backup_code' | 'authenticator')[],
-      preferredMethod: 'backup_code' as const,
-      enrollmentRequired: true,
+      emailMasked: uiLoginJson.emailMasked,
+      emailMfaAvailable: uiLoginJson.emailMfaAvailable,
+      emailMfaUnavailableReason: uiLoginJson.emailMfaUnavailableReason,
+      totpAvailable: uiLoginJson.totpAvailable,
+      totpEnrolled: uiLoginJson.totpEnrolled,
+      methods: uiLoginJson.methods,
+      preferredMethod: uiLoginJson.preferredMethod,
+      enrollmentRequired: Boolean(uiLoginJson.enrollmentRequired),
       attemptsLeft: 5,
       expiresInSeconds: 300
     };
 
-    // 3A. StrictMode mount/unmount/remount verifies AbortController prevents stale error or infinite spinner
+    // 3A. StrictMode mount/unmount/remount renders Email Verification + mandatory OK confirmation button without leaking secrets/OTPs
     const strictRoot = createRoot(mountContainer as any);
     await React.act(async () => {
       strictRoot.render(
@@ -835,60 +917,104 @@ async function runTests() {
         )
       );
     });
-    // Wait briefly for network fetch microtasks + state flush
     await React.act(async () => {
       await new Promise((r) => setTimeout(r, 80));
     });
 
     const renderedTextAfterLoad = mountContainer.textContent;
-    assert.ok(!renderedTextAfterLoad.includes('Generating 8 high-entropy single-use recovery codes'), 'Spinner must clear cleanly once recovery codes load');
-    assert.ok(renderedTextAfterLoad.includes('Save These 8 Single-Use Codes Now'), 'Recovery code enrollment header must render');
+    assert.ok(!renderedTextAfterLoad.includes('saidineshreddyp255@gmail.com'), 'Admin designated email must NEVER appear as destination for ordinary user');
+    assert.ok(renderedTextAfterLoad.includes('OK — Confirm & Send Code'), 'Mandatory OK confirmation button must render for Email Verification');
 
-    const codeButtons = mountContainer.querySelectorAll('button').filter((b) => /^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(b.textContent.trim()));
-    assert.strictEqual(codeButtons.length, 8, 'All 8 single-use recovery code tiles must render in UI');
-    const firstRenderedCodes = codeButtons.map((b) => b.textContent.trim());
-
-    // 3B. Switch to Authenticator App (Optional) tab -> loads QR panel -> switch back -> original recovery codes cached!
-    const authTabBtn = mountContainer.querySelectorAll('button').find((b) => b.textContent.includes('Authenticator App (Optional)'));
-    assert.ok(authTabBtn, 'Authenticator App (Optional) tab button must exist');
+    // 3B. Tab switching between Authenticator App & Recovery Code never exposes TOTP secrets or recovery codes
+    const authTabBtn = mountContainer.querySelectorAll('button').find((b) => b.textContent.includes('Authenticator App'));
+    assert.ok(authTabBtn, 'Authenticator App tab button must exist');
     await React.act(async () => {
       authTabBtn!.click();
-      await new Promise((r) => setTimeout(r, 80));
+      await new Promise((r) => setTimeout(r, 40));
     });
-    assert.ok(mountContainer.textContent.includes('Optional: Pair an Authenticator App'), 'Authenticator pairing tab must render');
+    assert.ok(
+      mountContainer.textContent.includes('Enter 6-Digit Authenticator Code'),
+      'Authenticator code entry tab must render'
+    );
+    assert.ok(!mountContainer.textContent.includes('Manual Setup Key'), 'Raw Base32 manual setup key must NOT be exposed in DOM');
 
-    const recTabBtn = mountContainer.querySelectorAll('button').find((b) => b.textContent.includes('Use a Recovery Code'));
-    assert.ok(recTabBtn, 'Use a Recovery Code tab button must exist');
+    const emailTabBtn = mountContainer.querySelectorAll('button').find((b) => b.textContent.includes('Email Verification'));
+    assert.ok(emailTabBtn, 'Email Verification tab button must exist');
     await React.act(async () => {
-      recTabBtn!.click();
+      emailTabBtn!.click();
     });
 
-    const codeButtonsAfterSwitchBack = mountContainer.querySelectorAll('button').filter((b) => /^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(b.textContent.trim()));
-    assert.strictEqual(codeButtonsAfterSwitchBack.length, 8, 'Switching tabs back must preserve recovery code tiles without re-spinning');
-
-    // Note: when Authenticator tab ran enroll-challenge before verification, DB updated backupCodes to authenticator panel's codes;
-    // MfaVerificationCard syncs `setRecoveryEnrollmentCodes(data.backupCodes)` on authenticator fetch, so verify tile code works end-to-end!
-    const activeTileCode = codeButtonsAfterSwitchBack[0].textContent.trim();
-    assert.ok(firstRenderedCodes.length === 8 && /^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(activeTileCode));
+    // 3C. Authorize transient Gmail OAuth token in JS memory, intercept upstream Gmail messages/send MIME email on backend, click OK — Confirm & Send Code, and verify OTP
+    const gmailMod = await import('../src/utils/gmailMfaDelivery.ts');
+    let sentMimeDecoded = '';
+    let sentToGmailEndpoint = false;
+    (globalThis as any).fetch = (input: any, init?: any) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url === 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send') {
+        sentToGmailEndpoint = true;
+        const parsedBody = JSON.parse(init?.body || '{}');
+        const b64 = String(parsedBody.raw || '').replace(/-/g, '+').replace(/_/g, '/');
+        sentMimeDecoded = Buffer.from(b64, 'base64').toString('utf8');
+        return Promise.resolve(
+          new Response(JSON.stringify({ id: 'gmail_msg_ui_001', threadId: 'thr_ui_001' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          })
+        );
+      }
+      const target = url.startsWith('http') ? url : `${baseUrl}${url}`;
+      return originalFetch(target, init);
+    };
 
     await React.act(async () => {
-      codeButtonsAfterSwitchBack[0].click();
+      gmailMod.setGmailAccessTokenInMemory('ya29.test-ui-gmail-token', 'sender@example.com');
+      await new Promise((r) => setTimeout(r, 30));
     });
-    const recInput = mountContainer.querySelector('input');
-    assert.strictEqual(recInput?.value, activeTileCode, 'Clicking a recovery code tile must populate the verification input');
+    assert.ok(!String((globalThis as any).localStorage?.getItem?.('gmail_token') || ''), 'OAuth token must stay in memory only');
+
+    const okConfirmSendBtn = mountContainer.querySelectorAll('button').find((b) =>
+      b.textContent.includes('OK — Confirm & Send Code')
+    );
+    assert.ok(okConfirmSendBtn, 'Mandatory OK — Confirm & Send Code button must exist');
+    await React.act(async () => {
+      okConfirmSendBtn!.click();
+      await new Promise((r) => setTimeout(r, 120));
+    });
+
+    assert.ok(sentToGmailEndpoint, 'Clicking OK — Confirm & Send Code must trigger server-side Gmail dispatch');
+    assert.ok(sentMimeDecoded.includes(`To: ${uiEmail}`), 'Email OTP must go ONLY to user approved email');
+    assert.ok(!sentMimeDecoded.includes('saidineshreddyp255@gmail.com'), 'Admin email must NOT receive ordinary user OTP');
+    const otpMatch = sentMimeDecoded.match(/Login Verification Code \(Single-Use\):\s*(\d{6})/);
+    assert.ok(otpMatch && otpMatch[1], 'Dispatched MIME email must contain 6-digit single-use Email OTP');
+    assert.ok(!mountContainer.textContent.includes(otpMatch[1]), 'Plaintext OTP must NEVER appear in frontend DOM');
+    assert.ok(mountContainer.textContent.includes('gmail_msg_ui_001'), 'Sent banner must display delivery reference ID');
+
+    // Fill the 6-digit inputs and submit email_otp verification
+    const digitInputs = Array.from(mountContainer.querySelectorAll('input'));
+    assert.strictEqual(digitInputs.length, 6, '6 single-digit Email OTP inputs must render');
+    const nativeSetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(digitInputs[0]), 'value')?.set;
+    await React.act(async () => {
+      otpMatch[1].split('').forEach((d, idx) => {
+        nativeSetter?.call(digitInputs[idx], d);
+        digitInputs[idx].dispatchEvent(new (globalThis as any).Event('input', { bubbles: true }));
+        digitInputs[idx].dispatchEvent(new (globalThis as any).Event('change', { bubbles: true }));
+      });
+    });
 
     const submitBtn = mountContainer.querySelectorAll('button').find((b) => b.textContent.includes('Verify & Authorize Zero-Trust Session'));
     assert.ok(submitBtn);
     await React.act(async () => {
       submitBtn!.click();
-      await new Promise((r) => setTimeout(r, 80));
+      await new Promise((r) => setTimeout(r, 100));
     });
-    assert.ok(verifiedSessionFromUi?.token && verifiedSessionFromUi.mfaMethod === 'backup_code', 'Clicking submit verifies recovery code and completes login');
+    assert.ok(verifiedSessionFromUi?.token && verifiedSessionFromUi.mfaMethod === 'email_otp', 'Submitting emailed OTP verifies MFA and completes login');
+    gmailMod.clearGmailAccessToken();
+
     await React.act(async () => {
       strictRoot.unmount();
     });
     doc.body.removeChild(mountContainer);
-    console.log('✔ PASS 3: MfaVerificationCard StrictMode AbortController spinner resolution, tab caching & click-to-verify flow verified');
+    console.log('✔ PASS 3: MfaVerificationCard conceals OTPs/secrets, enforces OK confirmation button, dispatches OTP only to user approved email, and verifies login');
 
     // =========================================================================
     // TEST 4 (Area 4): AuthModal Real-Time Approval Polling -> Automatic MFA Transition
@@ -976,8 +1102,8 @@ async function runTests() {
 
     assert.ok(
       authContainer.textContent.includes('Multi-Factor Authentication') &&
-      authContainer.textContent.includes('First-Time Laptop MFA Enrollment'),
-      'Real-time approval polling must automatically transition AuthModal straight into Factor 2 MFA enrollment'
+      authContainer.textContent.includes('Single-Use Recovery Code Verification'),
+      'Real-time approval polling must automatically transition AuthModal straight into Factor 2 MFA verification'
     );
     await React.act(async () => {
       authRoot.unmount();
@@ -1271,7 +1397,596 @@ async function runTests() {
     doc.body.removeChild(heatmapContainer);
     console.log('✔ PASS 6: ThreatHeatmap coordinate mapping, React 19 vector/temporal UI & live SHA-256 chain check verified');
 
-    console.log('\nALL RECOVERY CONCURRENCY, LOCAL D1 PERSISTENCE, HEATMAP & UI/REALTIME TESTS PASSED (6/6)\n');
+    // =========================================================================
+    // TEST 7: UserDatabaseModal Optional Authentication Email + Standalone EmailMfaVerification
+    // =========================================================================
+    const addedPayloads: any[] = [];
+    const udbContainer = doc.createElement('div');
+    doc.body.appendChild(udbContainer);
+    const udbRoot = createRoot(udbContainer as any);
+
+    await React.act(async () => {
+      udbRoot.render(
+        React.createElement(
+          ThemeProvider,
+          null,
+          React.createElement(UserDatabaseModal, {
+            isOpen: true,
+            onClose: () => {},
+            users: [],
+            onAddUser: async (u: any) => {
+              addedPayloads.push(u);
+              return {
+                success: true,
+                emailAssociation: {
+                  requested: Boolean(u.authEmail),
+                  normalizedEmail: u.authEmail || null,
+                  verificationEmailSent: Boolean(u.authEmail),
+                  requiresAdminApproval: Boolean(u.authEmail)
+                }
+              };
+            },
+            onDeleteUser: () => {},
+            onToggleRole: () => {},
+            onUpdateBaseRisk: () => {}
+          })
+        )
+      );
+    });
+
+    const openProvisionBtn = udbContainer.querySelectorAll('button').find((b: any) => b.textContent.includes('Save New User Login'));
+    assert.ok(openProvisionBtn, 'Save New User Login button must render');
+    await React.act(async () => {
+      openProvisionBtn!.click();
+    });
+
+    assert.ok(udbContainer.textContent.includes('Authentication Email (Optional)'), 'UserDatabaseModal must render Authentication Email (Optional)');
+    const udbInputs = udbContainer.querySelectorAll('input');
+    const unameInput = udbInputs.find((inp: any) => String(inp.getAttribute('placeholder') || '').includes('devops_elena'))!;
+    const pwdInput = udbInputs.find((inp: any) => String(inp.getAttribute('placeholder') || '').includes('Create user password'))!;
+    const authEmailInput = udbInputs.find((inp: any) => String(inp.getAttribute('placeholder') || '').includes('user@domain.com'))!;
+    assert.ok(unameInput && pwdInput && authEmailInput, 'Username, Password, and Authentication Email inputs must render');
+    const udbSetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(unameInput), 'value')?.set;
+
+    // Invalid email blocks submission cleanly
+    await React.act(async () => {
+      udbSetter?.call(unameInput, 'ui_provision_user');
+      unameInput.dispatchEvent(new (globalThis as any).Event('input', { bubbles: true }));
+      unameInput.dispatchEvent(new (globalThis as any).Event('change', { bubbles: true }));
+      udbSetter?.call(authEmailInput, 'not-an-email');
+      authEmailInput.dispatchEvent(new (globalThis as any).Event('input', { bubbles: true }));
+      authEmailInput.dispatchEvent(new (globalThis as any).Event('change', { bubbles: true }));
+      udbSetter?.call(pwdInput, 'StrongProvision!2026');
+      pwdInput.dispatchEvent(new (globalThis as any).Event('input', { bubbles: true }));
+      pwdInput.dispatchEvent(new (globalThis as any).Event('change', { bubbles: true }));
+    });
+    const udbForm = udbContainer.querySelector('form');
+    assert.ok(udbForm);
+    await React.act(async () => {
+      udbForm!.dispatchEvent(new (globalThis as any).Event('submit', { bubbles: true, cancelable: true }));
+    });
+    assert.strictEqual(addedPayloads.length, 0, 'Invalid email must be blocked client-side');
+
+    // Valid mixed-case email normalizes to lowercase and shows pending feedback notice
+    await React.act(async () => {
+      udbSetter?.call(authEmailInput, '  Mixed.Case.User@SecOps-Client.IO ');
+      authEmailInput.dispatchEvent(new (globalThis as any).Event('input', { bubbles: true }));
+      authEmailInput.dispatchEvent(new (globalThis as any).Event('change', { bubbles: true }));
+    });
+    await React.act(async () => {
+      udbForm!.dispatchEvent(new (globalThis as any).Event('submit', { bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    assert.strictEqual(addedPayloads.length, 1);
+    assert.strictEqual(addedPayloads[0].authEmail, 'mixed.case.user@secops-client.io', 'authEmail must normalize to lowercase');
+    assert.ok(udbContainer.textContent.includes('Ownership verification and Administrator email approval are required'));
+
+    await React.act(async () => {
+      udbRoot.unmount();
+    });
+    doc.body.removeChild(udbContainer);
+
+    // 7B: Standalone EmailMfaVerification double-click protection, Resend SENT status, countdown & 6-digit input
+    let emailSendCalls = 0;
+    const prevGlobalFetch = globalThis.fetch;
+    (globalThis as any).fetch = async (input: any, init?: any) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.endsWith('/api/auth/email/provider-status')) {
+        return new Response(JSON.stringify({
+          configured: true,
+          configuredProvider: 'resend',
+          resendConfigured: true,
+          emailFromConfigured: true,
+          sendingDomain: 'secops-zerotrust.io',
+          domainVerified: true,
+          domainVerificationStatus: 'verified',
+          gmailServerOAuthConfigured: false,
+          senderAddress: 'auth@secops-zerotrust.io',
+          oauthClientId: null,
+          oauthConsentTestingNote: ''
+        }), { status: 200 });
+      }
+      if (url.endsWith('/api/auth/mfa/email/send')) {
+        emailSendCalls += 1;
+        await new Promise((r) => setTimeout(r, 40));
+        return new Response(JSON.stringify({
+          success: true,
+          deliveryStatus: 'SENT',
+          provider: 'resend',
+          providerMessageId: 're_standalone_ui_999',
+          recipientMasked: 'u***@secops-client.io',
+          cooldownSeconds: 30,
+          expiresInSeconds: 300
+        }), { status: 200 });
+      }
+      return prevGlobalFetch(input, init);
+    };
+
+    const emvContainer = doc.createElement('div');
+    doc.body.appendChild(emvContainer);
+    const emvRoot = createRoot(emvContainer as any);
+    let capturedOtp = '';
+
+    const StandaloneEmvHarness = () => {
+      const [digits, setDigits] = React.useState(['', '', '', '', '', '']);
+      capturedOtp = digits.join('');
+      return React.createElement(EmailMfaVerification, {
+        challenge: {
+          mfaSessionId: 'ch_standalone_1',
+          username: 'resend_ui_user',
+          emailMasked: 'u***@secops-client.io',
+          emailMfaAvailable: true,
+          methods: ['email_otp'],
+          preferredMethod: 'email_otp',
+          attemptsLeft: 5,
+          expiresInSeconds: 300
+        } as any,
+        digits,
+        loading: false,
+        challengeSecondsLeft: 300,
+        onDigitsChange: setDigits,
+        onSubmitCode: () => {},
+        standalone: true
+      });
+    };
+
+    await React.act(async () => {
+      emvRoot.render(
+        React.createElement(
+          ThemeProvider,
+          null,
+          React.createElement(StandaloneEmvHarness)
+        )
+      );
+    });
+    await React.act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    const okBtn = emvContainer.querySelectorAll('button').find((b: any) => b.textContent.includes('OK — Confirm & Send Code'));
+    assert.ok(okBtn, 'Standalone EmailMfaVerification must render OK — Confirm & Send Code');
+
+    // Click twice rapidly -> in-flight lock ensures only 1 request fires
+    await React.act(async () => {
+      okBtn!.click();
+      okBtn!.click();
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    assert.strictEqual(emailSendCalls, 1, 'Duplicate rapid click must send only once');
+    assert.ok(emvContainer.textContent.includes('re_standalone_ui_999'), 'SENT status must show Resend provider message ID');
+    assert.ok(emvContainer.textContent.includes('OK — Confirm & Resend Code ('), 'Resend countdown must render after send');
+    const emvQrBadge = emvContainer.querySelector('[data-testid="email-verify-qr-badge"]');
+    assert.ok(emvQrBadge && emvQrBadge.querySelector('svg'), 'Email verification must display compact non-secret QR badge');
+
+    const emvInputs = Array.from(emvContainer.querySelectorAll('input'));
+    assert.strictEqual(emvInputs.length, 6);
+    const emvSetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(emvInputs[0]), 'value')?.set;
+    await React.act(async () => {
+      '654321'.split('').forEach((ch, idx) => {
+        emvSetter?.call(emvInputs[idx], ch);
+        emvInputs[idx].dispatchEvent(new (globalThis as any).Event('input', { bubbles: true }));
+        emvInputs[idx].dispatchEvent(new (globalThis as any).Event('change', { bubbles: true }));
+      });
+    });
+    assert.strictEqual(capturedOtp, '654321');
+
+    (globalThis as any).fetch = prevGlobalFetch;
+    await React.act(async () => {
+      emvRoot.unmount();
+    });
+    doc.body.removeChild(emvContainer);
+    console.log('✔ PASS 7: UserDatabaseModal optional authEmail & standalone EmailMfaVerification UI verified');
+
+    // =========================================================================
+    // TEST 8: AuthenticatorQrComponent Fade-In UI, Camera QR Scanner Parser & TOTP Import
+    // =========================================================================
+    const parsedGood = parseTotpQrPayload(
+      'otpauth://totp/ZeroTrust:alice_dev?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=ZeroTrust&algorithm=SHA1&digits=6&period=30'
+    );
+    assert.strictEqual(parsedGood.valid, true);
+    assert.strictEqual(parsedGood.secret, 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP');
+    assert.strictEqual(parsedGood.issuer, 'ZeroTrust');
+    assert.strictEqual(parsedGood.account, 'alice_dev');
+
+    const parsedInvalid = parseTotpQrPayload('https://not-an-otpauth-qr.example');
+    assert.strictEqual(parsedInvalid.valid, false);
+
+    // Mount AuthenticatorQrComponent unauthenticated first -> must render locked card
+    const aqrContainer = doc.createElement('div');
+    doc.body.appendChild(aqrContainer);
+    const aqrRoot = createRoot(aqrContainer as any);
+    await React.act(async () => {
+      aqrRoot.render(
+        React.createElement(
+          ThemeProvider,
+          null,
+          React.createElement(AuthenticatorQrComponent, {
+            isAuthenticated: false,
+            secret: 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP',
+            confirmCode: '',
+            busy: false,
+            onConfirmCodeChange: () => {},
+            onConfirmEnroll: () => {},
+            onCancelEnroll: () => {},
+            onImportScannedSecret: async () => true
+          })
+        )
+      );
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.ok(aqrContainer.querySelector('[data-testid="authenticator-qr-locked"]'), 'Unauthenticated AuthenticatorQrComponent must stay locked');
+    assert.strictEqual(aqrContainer.querySelectorAll('svg').length, 1); // Lock icon only, no QR SVG
+
+    // Mount authenticated AuthenticatorQrComponent -> protected state until backup confirmed -> Show QR Code reveals qrcode.react SVG + Scan Import / Cancel Scan switch
+    await React.act(async () => {
+      aqrRoot.render(
+        React.createElement(
+          ThemeProvider,
+          null,
+          React.createElement(AuthenticatorQrComponent, {
+            isAuthenticated: true,
+            accountName: 'alice_dev',
+            pendingEnroll: {
+              enrollmentId: 'totp_ui_anim_1',
+              secret: 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP',
+              provisioningUri: 'otpauth://totp/ServerlessSecOps:alice_dev?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=ServerlessSecOps',
+              issuer: 'ServerlessSecOps'
+            },
+            confirmCode: '',
+            busy: false,
+            onConfirmCodeChange: () => {},
+            onConfirmEnroll: () => {},
+            onCancelEnroll: () => {},
+            onImportScannedSecret: async () => true,
+            initialScannerOpen: false
+          })
+        )
+      );
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    assert.ok(aqrContainer.textContent.includes('Scan QR Code in Google Authenticator / Authy'));
+    assert.ok(aqrContainer.textContent.includes('Refreshes in '), '30s live countdown must render');
+
+    const showQrBtnBefore = aqrContainer.querySelectorAll('button').find((b: any) => b.textContent.includes('Show QR Code'));
+    assert.ok(showQrBtnBefore && showQrBtnBefore.disabled, 'Show QR Code must remain disabled until manual secret backup is confirmed');
+    assert.strictEqual(aqrContainer.querySelector('[data-testid="authenticator-qr-svg-wrap"]'), null, 'QR SVG must be hidden until confirmed & toggled');
+
+    const backupCheckbox = aqrContainer.querySelector('[data-testid="backup-confirm-checkbox"]') as any;
+    assert.ok(backupCheckbox, 'Backup confirmation checkbox must render');
+    await React.act(async () => {
+      backupCheckbox.click();
+      backupCheckbox.dispatchEvent(new (globalThis as any).Event('change', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    const showQrBtnAfter = aqrContainer.querySelectorAll('button').find((b: any) => b.textContent.includes('Show QR Code'));
+    assert.ok(showQrBtnAfter && !showQrBtnAfter.disabled, 'Show QR Code must enable after backup confirmation');
+    await React.act(async () => {
+      showQrBtnAfter!.click();
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    const qrSvgWrap = aqrContainer.querySelector('[data-testid="authenticator-qr-svg-wrap"]');
+    assert.ok(qrSvgWrap && qrSvgWrap.querySelector('svg'), 'Clicking Show QR Code must fade in qrcode.react SVG');
+
+    // Switch Display -> Scan Import -> Cancel Scan -> Display
+    const scanImportBtn = aqrContainer.querySelectorAll('button').find((b: any) => b.textContent.includes('Scan Import'));
+    assert.ok(scanImportBtn, 'Scan Import button must render');
+    await React.act(async () => {
+      scanImportBtn!.click();
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    assert.ok(aqrContainer.querySelector('[data-testid="totp-qr-scanner-panel"]'), 'Clicking Scan Import must open scanner view');
+
+    const cancelScanBtn = aqrContainer.querySelectorAll('button').find((b: any) => b.textContent.includes('Cancel Scan'));
+    assert.ok(cancelScanBtn, 'Cancel Scan button must render inside scanner view');
+    await React.act(async () => {
+      cancelScanBtn!.click();
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    assert.ok(aqrContainer.querySelector('[data-testid="authenticator-qr-card"]'), 'Clicking Cancel Scan must return to QR display view');
+
+    await React.act(async () => {
+      aqrRoot.unmount();
+    });
+    doc.body.removeChild(aqrContainer);
+
+    // Mount SidebarNavigation + AuthModal harness to verify logged-in Recovery Codes (7 · 24h) menu & Notify Admin view
+    const recMenuContainer = doc.createElement('div');
+    doc.body.appendChild(recMenuContainer);
+    const recMenuRoot = createRoot(recMenuContainer as any);
+    const future24hIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const prevRecFetch = globalThis.fetch;
+    (globalThis as any).fetch = async (input: any, init?: any) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.endsWith('/api/auth/email/status')) {
+        return new Response(JSON.stringify({
+          success: true,
+          authEmail: null,
+          emailMfaAvailable: false,
+          totpEnrolled: false,
+          recoveryCodesRemaining: 7,
+          recoveryCodesExpiresAt: future24hIso
+        }), { status: 200 });
+      }
+      return prevRecFetch(input, init);
+    };
+
+    const RecMenuHarness = () => {
+      const [tab, setTab] = React.useState('account' as 'account' | 'recovery');
+      const [authOpen, setAuthOpen] = React.useState(false);
+      const mockSession: any = {
+        token: 'hdr.eyJleHAiOjk5OTk5OTk5OTl9.sig',
+        loginTime: '12:00:00',
+        expiresInSeconds: 3600,
+        user: {
+          id: 'usr_rec_ui',
+          username: 'AliceDev',
+          password_hash: '•••',
+          role: 'Developer',
+          base_risk_score: 10,
+          mfa_backup_codes_remaining: 7,
+          recoveryCodesExpiresAt: future24hIso
+        }
+      };
+      return React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(SidebarNavigation, {
+          isOpen: true,
+          onClose: () => {},
+          activeTab: 'functions',
+          onSelectTab: () => {},
+          currentSession: mockSession,
+          onOpenCloudGuide: () => {},
+          onOpenDbModal: () => {},
+          onOpenAuthModal: () => { setTab('account'); setAuthOpen(true); },
+          onOpenRecoveryCodesMenu: () => { setTab('recovery'); setAuthOpen(true); }
+        }),
+        React.createElement(AuthModal, {
+          isOpen: authOpen,
+          initialTab: tab,
+          onClose: () => setAuthOpen(false),
+          users: [],
+          currentSession: mockSession,
+          onLoginSuccess: () => {},
+          onLogout: () => {}
+        })
+      );
+    };
+
+    await React.act(async () => {
+      recMenuRoot.render(
+        React.createElement(ThemeProvider, null, React.createElement(RecMenuHarness))
+      );
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    const sidebarRecBtn = recMenuContainer.querySelector('[data-testid="sidebar-recovery-codes-btn"]') as any;
+    assert.ok(sidebarRecBtn, 'Logged-in SidebarNavigation must render Recovery Codes (7 · 24h) menu button');
+    await React.act(async () => {
+      sidebarRecBtn.click();
+      await new Promise((r) => setTimeout(r, 60));
+    });
+    assert.ok(recMenuContainer.querySelector('[data-testid="recovery-codes-menu-panel"]'), 'Clicking Sidebar recovery option must open AuthModal recovery tab');
+    assert.ok(recMenuContainer.textContent.includes('remaining'), 'Recovery tab must show live 24h expiration countdown');
+    assert.ok(recMenuContainer.querySelector('[data-testid="notify-admin-recovery-btn"]'), 'Recovery tab must render Notify Admin (saidineshreddyp255@gmail.com) button');
+
+    (globalThis as any).fetch = prevRecFetch;
+    await React.act(async () => {
+      recMenuRoot.unmount();
+    });
+    doc.body.removeChild(recMenuContainer);
+
+    // Verify backend /api/auth/mfa/totp/import on Express using live computed code
+    const liveImportCode = await computeBrowserTotpCode('JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP');
+    const badPwdImport = await originalFetch(`${baseUrl}/api/auth/mfa/totp/import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({
+        secret: 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP',
+        currentPassword: 'WrongPassword!',
+        code: liveImportCode
+      })
+    });
+    assert.strictEqual(badPwdImport.status, 401, 'TOTP import must enforce password reauthentication');
+
+    const importTestUname = `TotpImport_${Date.now()}`;
+    const importTestPwd = 'StrongTotpImport!2026';
+    userRepository.create({
+      username: importTestUname,
+      password: importTestPwd,
+      role: 'Developer',
+      base_risk_score: 10,
+      status: 'APPROVED'
+    });
+    const impUser = userRepository.findByUsername(importTestUname)!;
+    const impToken = signJwt({
+      sub: impUser.id,
+      username: impUser.username,
+      role: impUser.role,
+      jti: `jti_imp_${crypto.randomBytes(4).toString('hex')}`,
+      expiresInSeconds: 3600
+    });
+    sessionRepository.createSession({
+      userId: impUser.id,
+      username: impUser.username,
+      role: impUser.role,
+      token: impToken,
+      expiresInSeconds: 3600
+    });
+
+    const goodImportRes = await originalFetch(`${baseUrl}/api/auth/mfa/totp/import`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${impToken}` },
+      body: JSON.stringify({
+        secret: 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP',
+        currentPassword: importTestPwd,
+        code: liveImportCode
+      })
+    });
+    const goodImportJson: any = await goodImportRes.json();
+    assert.strictEqual(goodImportRes.status, 200);
+    assert.strictEqual(goodImportJson.user.totp_enrolled, true);
+    console.log('✔ PASS 8: AuthenticatorQrComponent fade-in animation, QR parser & protected TOTP import verified');
+
+    // =========================================================================
+    // TEST 9: UserDatabaseModal Recovery Codes Tab (7 · 24h + Generate) & PersonalEmailMfaCard Admin/User Monthly Views
+    // =========================================================================
+    const { setActiveAuthToken: setAuthTok9 } = await import('../src/utils/authTokenStore.ts');
+    setAuthTok9(adminToken);
+
+    const recTabContainer = doc.createElement('div');
+    doc.body.appendChild(recTabContainer);
+    const recTabRoot = createRoot(recTabContainer as any);
+
+    await React.act(async () => {
+      recTabRoot.render(
+        React.createElement(
+          ThemeProvider,
+          null,
+          React.createElement(UserDatabaseModal, {
+            isOpen: true,
+            onClose: () => {},
+            users: [
+              {
+                id: 'usr_rec_tab_1',
+                username: uiUname,
+                password_hash: '•••',
+                role: 'Developer',
+                base_risk_score: 15,
+                status: 'APPROVED',
+                mfa_backup_codes_remaining: 4
+              } as any
+            ],
+            onAddUser: async () => ({ success: true }),
+            onDeleteUser: () => {},
+            onToggleRole: () => {},
+            onUpdateBaseRisk: () => {}
+          })
+        )
+      );
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    const recTabBtn = recTabContainer.querySelector('[data-testid="tab-recovery-codes"]') as any;
+    assert.ok(recTabBtn, 'UserDatabaseModal must render Recovery Codes (7 · 24h) tab');
+    await React.act(async () => {
+      recTabBtn.click();
+      await new Promise((r) => setTimeout(r, 80));
+    });
+
+    const adminRecView = recTabContainer.querySelector('[data-testid="admin-recovery-codes-view"]');
+    assert.ok(adminRecView, 'Clicking Recovery Codes tab must display Admin Active Recovery Codes View');
+
+    const genBtn = recTabContainer.querySelector(`[data-testid="generate-recovery-${uiUname}"]`) as any;
+    assert.ok(genBtn, 'Admin Recovery Codes View must render Generate button per principal');
+    await React.act(async () => {
+      genBtn.click();
+      await new Promise((r) => setTimeout(r, 120));
+    });
+    assert.ok(
+      recTabContainer.textContent.includes('Protected Single-Use Recovery Codes Issued') &&
+      recTabContainer.textContent.includes('7 single-use emergency bypass codes (24h expiry)'),
+      'Clicking Generate must issue 7 single-use codes with 24h expiry dialog'
+    );
+
+    setAuthTok9(null);
+    await React.act(async () => {
+      recTabRoot.unmount();
+    });
+    doc.body.removeChild(recTabContainer);
+
+    // 9B: PersonalEmailMfaCard renders Admin Direct Activation for Admin and Monthly Renewal (+30d) for regular users
+    const pemContainer = doc.createElement('div');
+    doc.body.appendChild(pemContainer);
+    const pemRoot = createRoot(pemContainer as any);
+
+    await React.act(async () => {
+      pemRoot.render(
+        React.createElement(
+          ThemeProvider,
+          null,
+          React.createElement(PersonalEmailMfaCard, {
+            currentSession: {
+              token: adminToken,
+              loginTime: '12:00:00',
+              expiresInSeconds: 3600,
+              user: { id: adminUser.id, username: 'secops_admin', password_hash: '•••', role: 'Super Administrator', base_risk_score: 5 }
+            },
+            emailStatus: {
+              isAdmin: true,
+              defaultAdminEmail: 'saidineshreddyp255@gmail.com',
+              authEmail: 'saidineshreddyp255@gmail.com',
+              emailMfaAvailable: true
+            },
+            emailStatusLoading: false,
+            onRefreshStatus: async () => {}
+          })
+        )
+      );
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.ok(pemContainer.querySelector('[data-testid="admin-direct-email-panel"]'), 'Admin must see direct email activation panel');
+    assert.ok(pemContainer.querySelector('[data-testid="admin-direct-email-btn"]'), 'Admin must see Direct Enter & Verify button');
+    assert.ok(pemContainer.textContent.includes('saidineshreddyp255@gmail.com'));
+
+    await React.act(async () => {
+      pemRoot.render(
+        React.createElement(
+          ThemeProvider,
+          null,
+          React.createElement(PersonalEmailMfaCard, {
+            currentSession: {
+              token: 'usr.tok.val',
+              loginTime: '12:00:00',
+              expiresInSeconds: 3600,
+              user: { id: 'usr_reg_9', username: 'AliceDev', password_hash: '•••', role: 'Developer', base_risk_score: 10 }
+            },
+            emailStatus: {
+              isAdmin: false,
+              defaultAdminEmail: 'saidineshreddyp255@gmail.com',
+              authEmail: 'alice@example.com',
+              authEmailVerified: true,
+              authEmailApproved: true,
+              authEmailMonthlyExpired: true,
+              emailMfaAvailable: false
+            },
+            emailStatusLoading: false,
+            onRefreshStatus: async () => {}
+          })
+        )
+      );
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    assert.ok(pemContainer.querySelector('[data-testid="request-monthly-renewal-btn"]'), 'User must see Request 21-Day Renewal (+21d) button');
+    assert.ok(pemContainer.textContent.includes('21-Day Permission Expired'));
+
+    await React.act(async () => {
+      pemRoot.unmount();
+    });
+    doc.body.removeChild(pemContainer);
+    console.log('✔ PASS 9: UserDatabaseModal Recovery Codes (7 · 24h) tab + PersonalEmailMfaCard Admin/User monthly UI verified');
+
+    console.log('\nALL RECOVERY CONCURRENCY, LOCAL D1 PERSISTENCE, HEATMAP & UI/REALTIME TESTS PASSED (9/9)\n');
   } finally {
     globalThis.fetch = originalFetch;
     if (originalEventSource) (globalThis as any).EventSource = originalEventSource;

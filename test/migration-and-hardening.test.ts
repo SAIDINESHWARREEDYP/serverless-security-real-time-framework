@@ -123,10 +123,30 @@ async function runTests() {
       }
       assert.ok(cleanInspect.indexes.has('idx_mfa_challenges_token'), 'Missing idx_mfa_challenges_token');
       assert.ok(cleanInspect.indexes.has('idx_mfa_challenges_user'), 'Missing idx_mfa_challenges_user');
-      assert.strictEqual(cleanInspect.migrations.length, 4, 'Expected 4 applied migrations in clean DB');
+      assert.strictEqual(cleanInspect.migrations.length, 9, 'Expected 9 applied migrations in clean DB');
       assert.ok(cleanInspect.migrations.includes('0004_mfa_enrollment_status.sql'), 'Expected 0004_mfa_enrollment_status.sql');
+      assert.ok(cleanInspect.migrations.includes('0005_individual_email_mfa.sql'), 'Expected 0005_individual_email_mfa.sql');
+      assert.ok(cleanInspect.migrations.includes('0006_recovery_codes_ttl.sql'), 'Expected 0006_recovery_codes_ttl.sql');
+      assert.ok(cleanInspect.migrations.includes('0007_monthly_email_permission.sql'), 'Expected 0007_monthly_email_permission.sql');
+      assert.ok(cleanInspect.migrations.includes('0008_admin_security_layer.sql'), 'Expected 0008_admin_security_layer.sql');
+      assert.ok(cleanInspect.migrations.includes('0009_hardening_service_binding_21d_totp.sql'), 'Expected 0009_hardening_service_binding_21d_totp.sql');
+      for (const secTbl of [
+        'admin_perimeter_config',
+        'admin_do_sessions',
+        'admin_trusted_devices',
+        'break_glass_requests',
+        'admin_security_audit',
+        'honeypot_events',
+        'admin_secret_rate_limits'
+      ]) {
+        assert.ok(cleanInspect.tables.has(secTbl), `Missing admin security table in clean DB: ${secTbl}`);
+      }
       const userCols = (cleanInspect.raw.prepare('PRAGMA table_info(users)').all() as { name: string }[]).map((c) => c.name);
       assert.ok(userCols.includes('mfa_enrolled'), 'users table must include mfa_enrolled column');
+      const sessCols = (cleanInspect.raw.prepare('PRAGMA table_info(sessions)').all() as { name: string }[]).map((c) => c.name);
+      assert.ok(sessCols.includes('revocation_epoch'), 'sessions table must include revocation_epoch column');
+      const activeSessCols = (cleanInspect.raw.prepare('PRAGMA table_info(active_sessions)').all() as { name: string }[]).map((c) => c.name);
+      assert.ok(activeSessCols.includes('revocation_epoch'), 'active_sessions table must include revocation_epoch column');
 
       const seededAdmin = cleanDb.getUser('secops_admin');
       assert.ok(seededAdmin, 'Seeded secops_admin record should exist');
@@ -170,8 +190,10 @@ async function runTests() {
     const upgradedInspect = getTablesAndIndexes(tmpLegacyPath);
     try {
       assert.ok(upgradedInspect.tables.has('mfa_challenges'), 'Upgraded DB must contain mfa_challenges');
+      assert.ok(upgradedInspect.tables.has('admin_do_sessions'), 'Upgraded DB must contain admin_do_sessions');
+      assert.ok(upgradedInspect.tables.has('admin_secret_rate_limits'), 'Upgraded DB must contain admin_secret_rate_limits');
       assert.ok(upgradedInspect.indexes.has('idx_mfa_challenges_token'), 'Upgraded DB must contain idx_mfa_challenges_token');
-      assert.strictEqual(upgradedInspect.migrations.length, 4, 'Repeated initialization must keep exactly 4 migration entries');
+      assert.strictEqual(upgradedInspect.migrations.length, 9, 'Repeated initialization must keep exactly 9 migration entries');
       const preservedUser = upgradedInspect.raw.prepare('SELECT password_hash, status, mfa_enrolled FROM users WHERE id = ?').get('usr_legacy_custom') as any;
       assert.strictEqual(preservedUser?.password_hash, 'custom_legacy_hash_keep_me', 'Existing custom user hash must not be overwritten');
       assert.strictEqual(Number(preservedUser?.mfa_enrolled), 0, 'Unverified legacy user must default to mfa_enrolled = 0');
@@ -634,7 +656,9 @@ async function runTests() {
     );
     assert.strictEqual(wRegenRes.status, 200);
     const wRegenJson: any = await wRegenRes.json();
-    assert.ok(Array.isArray(wRegenJson.plaintextCodes) && wRegenJson.plaintextCodes.length === 8);
+    assert.ok(Array.isArray(wRegenJson.plaintextCodes) && wRegenJson.plaintextCodes.length === 7, 'Admin recovery code issuance must generate 7 single-use codes');
+    assert.strictEqual(wRegenJson.expiresInHours, 24);
+    assert.ok(typeof wRegenJson.expiresAt === 'string' && new Date(wRegenJson.expiresAt).getTime() > Date.now());
 
     const wResetRes = await worker.fetch(
       new Request('http://localhost:3000/api/system/users/secops_admin/mfa-reset', {

@@ -86,7 +86,7 @@ function sha256Hex(ascii: string): string {
     0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
     0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
     0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f, 0xc67178f2
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
   ];
 
   let compositeAscii = ascii + '\x80';
@@ -229,18 +229,21 @@ export function verifyTotpToken(
       };
     }
 
-    // Also check previous and next windows (+/- 1 window) if standard check did not cover
-    for (const offset of [-1, 1, -2, 2]) {
-      const altEpoch = adjustedEpoch + (offset * 30);
-      const altToken = generateSync({ secret: normSecret, epoch: altEpoch });
-      if (altToken === cleanToken) {
-        return {
-          valid: true,
-          delta: offset,
-          timeWindow: Math.floor(altEpoch / 30),
-          expectedToken,
-          serverTimeIso
-        };
+    // Strictly enforce bounded +/- 1 time-step tolerance (30s skew) if standard check did not cover
+    const boundedWindow = Math.max(0, Math.min(1, Math.floor(window)));
+    if (boundedWindow >= 1) {
+      for (const offset of [-1, 1]) {
+        const altEpoch = adjustedEpoch + (offset * 30);
+        const altToken = generateSync({ secret: normSecret, epoch: altEpoch });
+        if (altToken === cleanToken) {
+          return {
+            valid: true,
+            delta: offset,
+            timeWindow: Math.floor(altEpoch / 30),
+            expectedToken,
+            serverTimeIso
+          };
+        }
       }
     }
 

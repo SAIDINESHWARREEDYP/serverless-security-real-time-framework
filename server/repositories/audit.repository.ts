@@ -1074,6 +1074,119 @@ class AuditRepository {
     return row?.count || 0;
   }
 
+  public getDailyActivitySeries(days = 7, nowMs = Date.now()): Array<{
+    date: string;
+    dayLabel: string;
+    activeSessions: number;
+    sessionsStarted: number;
+    blockedRequests: number;
+    allowedRequests: number;
+    totalRequests: number;
+  }> {
+    const clampedDays = Math.max(1, Math.min(30, Math.floor(days)));
+    const nowDate = new Date(nowMs);
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      month: 'short',
+      day: 'numeric',
+      timeZone: 'UTC'
+    });
+
+    const buckets: Array<{ date: string; dayLabel: string }> = [];
+    for (let offset = clampedDays - 1; offset >= 0; offset--) {
+      const d = new Date(Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate() - offset));
+      buckets.push({
+        date: d.toISOString().slice(0, 10),
+        dayLabel: fmt.format(d)
+      });
+    }
+
+    const firstDay = buckets[0].date;
+
+    const auditByDay = new Map<string, { blocked: number; allowed: number }>();
+    try {
+      const auditRows = db.prepare(
+        `SELECT substr(COALESCE(timestamp, created_at), 1, 10) AS day,
+                SUM(CASE WHEN status = 'BLOCKED' THEN 1 ELSE 0 END) AS blocked_count,
+                SUM(CASE WHEN status = 'ALLOWED' THEN 1 ELSE 0 END) AS allowed_count
+         FROM audit_events
+         WHERE substr(COALESCE(timestamp, created_at), 1, 10) >= ?
+         GROUP BY day`
+      ).bind(firstDay).all<any>();
+
+      for (const r of auditRows.results || []) {
+        if (r?.day) {
+          auditByDay.set(String(r.day), {
+            blocked: Number(r.blocked_count || 0),
+            allowed: Number(r.allowed_count || 0)
+          });
+        }
+      }
+    } catch {
+      // Return zeroes if table not initialized yet
+    }
+
+    // Gather non-revoked sessions from active_sessions & sessions, deduplicated by token or id
+    const uniqueSessions = new Map<string, { createdDay: string; expiresDay: string | null }>();
+    const addSessionRows = (rows: any[]) => {
+      for (const s of rows) {
+        const key = String(s?.token || s?.session_token || s?.id || '');
+        const createdDay = String(s?.created_at || '').slice(0, 10);
+        const expiresDay = s?.expires_at ? String(s.expires_at).slice(0, 10) : null;
+        if (!key || !/^\d{4}-\d{2}-\d{2}$/.test(createdDay)) continue;
+        if (!uniqueSessions.has(key)) {
+          uniqueSessions.set(key, { createdDay, expiresDay });
+        }
+      }
+    };
+
+    try {
+      const activeRows = db.prepare(
+        `SELECT id, token, created_at, expires_at
+         FROM active_sessions
+         WHERE revoked = 0 AND (expires_at IS NULL OR substr(expires_at, 1, 10) >= ?)`
+      ).bind(firstDay).all<any>();
+      addSessionRows(activeRows.results || []);
+    } catch {
+      // Ignore if active_sessions unavailable
+    }
+
+    try {
+      const sessionRows = db.prepare(
+        `SELECT id, session_token AS token, created_at, expires_at
+         FROM sessions
+         WHERE status != 'revoked' AND (expires_at IS NULL OR substr(expires_at, 1, 10) >= ?)`
+      ).bind(firstDay).all<any>();
+      addSessionRows(sessionRows.results || []);
+    } catch {
+      // Ignore if sessions unavailable
+    }
+
+    return buckets.map(({ date, dayLabel }) => {
+      const auditCounts = auditByDay.get(date) || { blocked: 0, allowed: 0 };
+      let activeSessions = 0;
+      let sessionsStarted = 0;
+
+      for (const sess of uniqueSessions.values()) {
+        if (sess.createdDay === date) {
+          sessionsStarted++;
+        }
+        if (sess.createdDay <= date && (!sess.expiresDay || sess.expiresDay >= date)) {
+          activeSessions++;
+        }
+      }
+
+      return {
+        date,
+        dayLabel,
+        activeSessions,
+        sessionsStarted,
+        blockedRequests: auditCounts.blocked,
+        allowedRequests: auditCounts.allowed,
+        totalRequests: auditCounts.blocked + auditCounts.allowed
+      };
+    });
+  }
+
   public getRecentUserRequestCount(username: string, windowMs = 60000): number {
     return db.getRecentRequestCount(username, windowMs);
   }

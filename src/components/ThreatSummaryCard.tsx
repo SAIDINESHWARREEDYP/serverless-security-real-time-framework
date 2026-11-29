@@ -135,7 +135,7 @@ export const ThreatSummaryCard: React.FC<ThreatSummaryCardProps> = ({ logs }) =>
     <section
       id="threat-summary-card"
       aria-label="Real-time Threat Summary"
-      className="glossy-panel p-5 rounded-2xl font-mono relative overflow-hidden transition-colors duration-200"
+      className="ios-liquid-glass p-5 rounded-3xl font-mono relative overflow-hidden transition-colors duration-200"
     >
       {/* Decorative top accent line reflecting threat level */}
       <div
@@ -181,7 +181,7 @@ export const ThreatSummaryCard: React.FC<ThreatSummaryCardProps> = ({ logs }) =>
       {/* Core Metrics & Visual Risk Radial Meter Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5 mb-5">
         {/* Metric 1: Visual Radial Threat Dial */}
-        <div className={`glossy-panel glossy-card-hover p-3.5 rounded-2xl flex items-center justify-between gap-2 sm:col-span-2 lg:col-span-1 shadow-xs`}>
+        <div className={`ios-glass-subcard glossy-card-hover p-3.5 rounded-2xl flex items-center justify-between gap-2 sm:col-span-2 lg:col-span-1 shadow-xs`}>
           <div className="relative w-18 h-18 shrink-0 flex items-center justify-center">
             <svg className="w-18 h-18 -rotate-90 transform" viewBox="0 0 90 90">
               {/* Background circle */}
@@ -254,7 +254,7 @@ export const ThreatSummaryCard: React.FC<ThreatSummaryCardProps> = ({ logs }) =>
         {/* Metric 2: Critical Blocks (Risk > 75) */}
         <div
           id="metric-critical-blocks"
-          className="glossy-panel glossy-card-hover p-3.5 rounded-2xl flex flex-col justify-between shadow-xs"
+          className="ios-glass-subcard glossy-card-hover p-3.5 rounded-2xl flex flex-col justify-between shadow-xs"
         >
           <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 uppercase font-semibold">
             <span>Critical Blocks (&ge;75%)</span>
@@ -279,7 +279,7 @@ export const ThreatSummaryCard: React.FC<ThreatSummaryCardProps> = ({ logs }) =>
         {/* Metric 3: Average Threat Level */}
         <div
           id="metric-avg-threat"
-          className="glossy-panel glossy-card-hover p-3.5 rounded-2xl flex flex-col justify-between shadow-xs"
+          className="ios-glass-subcard glossy-card-hover p-3.5 rounded-2xl flex flex-col justify-between shadow-xs"
         >
           <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 uppercase font-semibold">
             <span>Average Threat</span>
@@ -318,7 +318,7 @@ export const ThreatSummaryCard: React.FC<ThreatSummaryCardProps> = ({ logs }) =>
         {/* Metric 4: Critical Mean Severity */}
         <div
           id="metric-crit-severity"
-          className="glossy-panel glossy-card-hover p-3.5 rounded-2xl flex flex-col justify-between shadow-xs"
+          className="ios-glass-subcard glossy-card-hover p-3.5 rounded-2xl flex flex-col justify-between shadow-xs"
         >
           <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 uppercase font-semibold">
             <span>Mean Crit Severity</span>
@@ -341,7 +341,7 @@ export const ThreatSummaryCard: React.FC<ThreatSummaryCardProps> = ({ logs }) =>
         {/* Metric 5: Intercepted Principals */}
         <div
           id="metric-affected-principals"
-          className="glossy-panel glossy-card-hover p-3.5 rounded-2xl flex flex-col justify-between shadow-xs"
+          className="ios-glass-subcard glossy-card-hover p-3.5 rounded-2xl flex flex-col justify-between shadow-xs"
         >
           <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 uppercase font-semibold">
             <span>Flagged Principals</span>

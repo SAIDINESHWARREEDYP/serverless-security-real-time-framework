@@ -150,3 +150,24 @@ export const CONFIG = {
   MAX_PAYLOAD_BYTES: 512 * 1024 // 512 KB
 };
 
+/**
+ * Runtime resolution for ADMIN_LOGIN_SECRET.
+ * Reads exclusively from server environment variables; never hardcoded or persisted to database/client.
+ */
+export function getAdminLoginSecret(): { configured: boolean; secret?: string; error?: string } {
+  const raw = process.env.ADMIN_LOGIN_SECRET?.trim();
+  if (!raw) {
+    return {
+      configured: false,
+      error: 'Administrator login secret is not configured on the server (ADMIN_LOGIN_SECRET).'
+    };
+  }
+  if (raw.length < 12) {
+    return {
+      configured: false,
+      error: 'Administrator login secret configuration violates minimum 12-character entropy policy.'
+    };
+  }
+  return { configured: true, secret: raw };
+}
+

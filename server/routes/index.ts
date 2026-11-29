@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { Router, Request, Response, NextFunction } from 'express';
 import v1Router from './v1/index.ts';
 import auditRoutes from './v1/audit.routes.ts';
+import aiRoutes from './v1/ai.routes.ts';
 import { authController } from '../controllers/auth.controller.ts';
 import { userController } from '../controllers/user.controller.ts';
 import { policyController } from '../controllers/policy.controller.ts';
@@ -21,7 +22,23 @@ import { passwordRequestRepository } from '../repositories/password-request.repo
 import { usernameRequestRepository } from '../repositories/username-request.repository.ts';
 import { verificationService } from '../services/verification.service.ts';
 import { authService } from '../services/auth.service.ts';
+import { emailAuthService } from '../services/emailAuth.service.ts';
+import { normalizeAndValidateEmail } from '../services/emailDelivery.service.ts';
 import { db } from '../db.ts';
+import adminSecurityRouter, {
+  expressAuditForwarder,
+  expressD1Adapter,
+  expressHeadersToWeb,
+  getAdminAccessEnvFromProcess
+} from './adminSecurity.routes.ts';
+import { PublicApplicationWorker } from '../../src/security/publicAppWorker.ts';
+import { AdminAuditService } from '../../src/security/adminAuditService.ts';
+import {
+  ADMIN_WORKER_MAX_BODY_BYTES,
+  AdminWorkerClientError,
+  sanitizeOutboundAdminHeaders,
+  validateAdminWorkerPath
+} from '../../src/services/adminWorkerClient.ts';
 import {
   generateRecoveryCodes,
   getTotpRemainingSeconds
@@ -45,9 +62,95 @@ const OPS_VIEW_ROLES = new Set(['Admin', 'Super Administrator', 'Security Admini
 
 const rootRouter = Router();
 
-// 1. Mount API Version 1 & Direct Audit Alias
+// 0. PublicApplicationWorker host-isolation guard when admin host isolation is active
+rootRouter.use(async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const fullPath = `/api${req.path}`;
+    const fullUrl = `${req.protocol}://${req.get('host') || 'localhost:3000'}${req.originalUrl}`;
+    const isoCheck = await PublicApplicationWorker.checkPublicHostIsolation({
+      headers: expressHeadersToWeb(req),
+      url: fullUrl,
+      db: expressD1Adapter,
+      env: getAdminAccessEnvFromProcess(),
+      pathname: fullPath,
+      method: req.method,
+      ipAddress: req.ip,
+      forwardMainAudit: expressAuditForwarder
+    });
+    if (!isoCheck.allowed) {
+      return res.status(isoCheck.status).json({
+        success: false,
+        errorCode: 'ADMIN_PERIMETER_HOST_MISMATCH',
+        error: isoCheck.error
+      });
+    }
+    next();
+  } catch {
+    next();
+  }
+});
+
+// 1. Mount Admin Security Architecture, Authenticated Admin Proxy, API Version 1 & Direct Audit Alias
+rootRouter.use('/admin', adminSecurityRouter);
+rootRouter.all(
+  '/admin-proxy/*',
+  authenticateMiddleware,
+  requireRole('Super Administrator', 'Security Administrator', 'Admin'),
+  (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const targetSuffix = String(req.params[0] || '');
+      const fullAdminPath = validateAdminWorkerPath(`/api/admin/${targetSuffix}`, req.method);
+
+      const contentLen = Number(req.header('content-length') || 0);
+      if (Number.isFinite(contentLen) && contentLen > ADMIN_WORKER_MAX_BODY_BYTES) {
+        return res.status(413).json({
+          success: false,
+          errorCode: 'ADMIN_PROXY_PAYLOAD_TOO_LARGE',
+          error: 'Payload exceeds 256KB admin boundary limit.'
+        });
+      }
+
+      // Strip spoofable client identity headers before forwarding into isolated admin plane
+      const stripped = sanitizeOutboundAdminHeaders(
+        {
+          userId: req.user!.id,
+          username: req.user!.username,
+          role: req.user!.role,
+          revocationEpoch: Number(req.session?.revocation_epoch ?? 1),
+          adminSessionId: req.adminSessionId || req.header('X-Admin-Session-ID')?.trim() || null,
+          ipAddress: req.ip,
+          requestId: req.traceId || null
+        },
+        expressHeadersToWeb(req)
+      );
+      req.headers['x-internal-caller-id'] = stripped.get('X-Internal-Caller-Id') || req.user!.id;
+      req.headers['x-internal-caller-username'] = stripped.get('X-Internal-Caller-Username') || req.user!.username;
+      req.headers['x-internal-caller-role'] = stripped.get('X-Internal-Caller-Role') || req.user!.role;
+      req.headers['x-internal-auth-epoch'] = stripped.get('X-Internal-Auth-Epoch') || '1';
+
+      const qsIndex = req.originalUrl.indexOf('?');
+      const qs = qsIndex >= 0 ? req.originalUrl.slice(qsIndex) : '';
+      req.url = `${fullAdminPath.replace(/^\/api\/admin/, '')}${qs}`;
+      return adminSecurityRouter(req, res, next);
+    } catch (err: any) {
+      if (err instanceof AdminWorkerClientError) {
+        return res.status(err.status).json({
+          success: false,
+          errorCode: err.errorCode,
+          error: err.message
+        });
+      }
+      return res.status(503).json({
+        success: false,
+        errorCode: 'ADMIN_PROXY_FAIL_CLOSED',
+        error: err?.message || 'Admin proxy dispatch blocked (fail-closed).'
+      });
+    }
+  }
+);
 rootRouter.use('/v1', v1Router);
 rootRouter.use('/audit', auditRoutes);
+rootRouter.use('/ai', aiRoutes);
 
 // 2. Health & Telemetry & NTP Time Synchronization
 rootRouter.get('/health', healthController.getHealth);
@@ -304,8 +407,8 @@ rootRouter.get('/auth/status', (req: Request, res: Response) => {
 });
 
 // 6. User Management Routes (Protected: Admin clearance required)
-rootRouter.post('/system/users', authenticateMiddleware, requireRole('Super Administrator', 'Security Administrator', 'Admin'), (req, res) => {
-  const { username, password, role, base_risk_score, department, status, email, requestJustification } = req.body;
+rootRouter.post('/system/users', authenticateMiddleware, requireRole('Super Administrator', 'Security Administrator', 'Admin'), async (req, res) => {
+  const { username, password, role, base_risk_score, department, status, email, authEmail, authenticationEmail, requestJustification } = req.body;
   const cleanUsername = typeof username === 'string' ? username.trim() : '';
   if (!cleanUsername) {
     return res.status(400).json({ error: 'Username is required.' });
@@ -334,6 +437,29 @@ rootRouter.post('/system/users', authenticateMiddleware, requireRole('Super Admi
     validatedRisk = parsedRisk;
   }
 
+  const rawRequestedAuthEmail =
+    typeof authEmail === 'string'
+      ? authEmail.trim()
+      : typeof authenticationEmail === 'string'
+      ? authenticationEmail.trim()
+      : typeof email === 'string' && email.trim() && !email.trim().toLowerCase().endsWith('@corp.internal')
+      ? email.trim()
+      : '';
+
+  let normalizedAuthEmail: string | null = null;
+  if (rawRequestedAuthEmail) {
+    const emailCheck = normalizeAndValidateEmail(rawRequestedAuthEmail);
+    if (!emailCheck.valid || !emailCheck.normalized) {
+      return res.status(400).json({ error: emailCheck.error || 'Invalid Authentication Email address.' });
+    }
+    normalizedAuthEmail = emailCheck.normalized;
+
+    const avail = emailAuthService.checkEmailAvailability(normalizedAuthEmail, '__new_user__');
+    if (!avail.available) {
+      return res.status(avail.status || 409).json({ error: avail.error });
+    }
+  }
+
   const user = userRepository.create({
     username: cleanUsername,
     password: password.trim(),
@@ -341,11 +467,51 @@ rootRouter.post('/system/users', authenticateMiddleware, requireRole('Super Admi
     base_risk_score: validatedRisk,
     department,
     status: normalizedStatus,
-    email,
+    email: typeof email === 'string' && email.trim() ? email.trim().toLowerCase() : undefined,
     request_justification: requestJustification,
     approved_by: req.user!.username
   });
-  return res.json({ success: true, user: userRepository.sanitize(user), message: `Identity [${user.username}] saved into database.` });
+
+  let emailAssociation: any = null;
+  if (normalizedAuthEmail) {
+    const originHeader = typeof req.headers['origin'] === 'string' ? req.headers['origin'].trim() : '';
+    const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
+    const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:3000';
+    const appOrigin = (originHeader || `${proto}://${host}`).replace(/\/+$/, '');
+    const transientGmailAccessToken =
+      typeof req.headers['x-gmail-access-token'] === 'string' && req.headers['x-gmail-access-token'].trim().length >= 16
+        ? req.headers['x-gmail-access-token'].trim()
+        : undefined;
+
+    const assocOut = await emailAuthService.submitEmailAssociationRequest({
+      userId: user.id,
+      username: user.username,
+      rawEmail: normalizedAuthEmail,
+      requestType: 'INITIAL',
+      appOrigin,
+      transientGmailAccessToken
+    });
+    emailAssociation = {
+      requested: true,
+      requestId: assocOut.request?.id,
+      requestedEmail: normalizedAuthEmail,
+      approvalStatus: assocOut.request?.approval_status || 'PENDING',
+      ownershipVerified: false,
+      verificationEmailSent: Boolean(assocOut.verificationEmailSent),
+      provider: assocOut.provider,
+      providerMessageId: assocOut.providerMessageId,
+      ...(assocOut.deliveryError ? { deliveryError: assocOut.deliveryError } : {})
+    };
+  }
+
+  return res.json({
+    success: true,
+    user: userRepository.sanitize(user),
+    ...(emailAssociation ? { emailAssociation } : {}),
+    message: normalizedAuthEmail
+      ? `Identity [${user.username}] saved into database. Ownership verification requested for [${normalizedAuthEmail}] (pending user verification and Admin email approval).`
+      : `Identity [${user.username}] saved into database.`
+  });
 });
 
 rootRouter.post('/system/users/batch-seed', authenticateMiddleware, requireRole('Super Administrator', 'Security Administrator', 'Admin'), (req, res) => {
@@ -429,7 +595,7 @@ rootRouter.patch('/system/users/:username', authenticateMiddleware, requireRole(
   return res.json({ success: true, user: updated ? userRepository.sanitize(updated) : null });
 });
 
-// Single-use recovery bypass codes generation for user profile (self or Admin only)
+// Single-use recovery bypass codes generation for user profile (7 codes, 24h TTL, self or Admin only)
 rootRouter.post('/system/users/:username/recovery-codes', authenticateMiddleware, (req: Request, res: Response) => {
   const { username } = req.params;
   const user = userRepository.findByUsername(username);
@@ -443,9 +609,12 @@ rootRouter.post('/system/users/:username/recovery-codes', authenticateMiddleware
     return res.status(403).json({ error: 'Forbidden: Only the principal owner or an Administrator may regenerate recovery codes.' });
   }
 
-  const { plaintextCodes, hashedCodes } = generateRecoveryCodes(8);
+  const ttlMs = 24 * 60 * 60 * 1000;
+  const expiresAtIso = new Date(Date.now() + ttlMs).toISOString();
+  const { plaintextCodes, hashedCodes } = generateRecoveryCodes(7);
   userRepository.update(user.id, {
     mfa_backup_codes: hashedCodes,
+    mfa_backup_codes_expires_at: expiresAtIso,
     mfa_enabled: true
   });
 
@@ -454,9 +623,15 @@ rootRouter.post('/system/users/:username/recovery-codes', authenticateMiddleware
     requested_function: `/api/system/users/${user.username}/recovery-codes`,
     calculated_risk: 10,
     status: 'ALLOWED',
-    reason: `[RECOVERY CODES GENERATED] Created 8 single-use bypass codes for ${user.username} by ${caller.username}. Hashes stored in D1.`,
+    reason: `[RECOVERY CODES GENERATED] Created 7 single-use bypass codes (24h expiry: ${expiresAtIso}) for ${user.username} by ${caller.username}. SHA-256 hashes stored in D1.`,
     verification_latency_ms: 1.1,
     event_type: 'RECOVERY_CODES_GENERATED'
+  });
+
+  auditRepository.broadcast({
+    type: 'RECOVERY_CODES_UPDATED',
+    data: { username: user.username, remainingCodes: plaintextCodes.length, expiresAt: expiresAtIso },
+    timestamp: new Date().toISOString()
   });
 
   return res.json({
@@ -464,9 +639,22 @@ rootRouter.post('/system/users/:username/recovery-codes', authenticateMiddleware
     username: user.username,
     plaintextCodes,
     codesCount: plaintextCodes.length,
-    message: `Generated ${plaintextCodes.length} single-use bypass recovery codes for ${user.username}.`
+    expiresAt: expiresAtIso,
+    expiresInHours: 24,
+    expiresInSeconds: 86400,
+    message: `Generated ${plaintextCodes.length} single-use bypass recovery codes (valid for 24 hours) for ${user.username}.`
   });
 });
+
+rootRouter.get(
+  '/system/recovery-codes/overview',
+  authenticateMiddleware,
+  requireRole('Super Administrator', 'Security Administrator', 'Admin'),
+  (_req: Request, res: Response) => {
+    const records = emailAuthService.getRecoveryCodesOverview();
+    return res.json({ success: true, principals: records, records });
+  }
+);
 
 // Admin-triggered MFA enrollment reset (allows user to re-pair a new Authenticator on next login)
 rootRouter.post('/system/users/:username/mfa-reset', authenticateMiddleware, requireRole('Super Administrator', 'Security Administrator', 'Admin'), (req: Request, res: Response) => {
@@ -627,12 +815,244 @@ rootRouter.get('/system/users/:username/credentials', authenticateMiddleware, (r
     role: user.role,
     mfa_enabled: Boolean(user.mfa_enabled),
     mfaConfigured: Boolean(user.mfa_secret && user.mfa_secret.trim().length > 0),
+    totp_enrolled: Boolean(user.totp_enrolled || (typeof user.last_totp_step === 'number' && user.last_totp_step > 0)),
+    auth_email_verified: Boolean(user.auth_email_verified),
+    auth_email_approved: Boolean(user.auth_email_approved),
     issuer: 'ServerlessSecOps',
     timeStep30s: remaining.timeStep,
     secondsRemaining: remaining.secondsRemaining,
     backupCodesCount: Array.isArray(user.mfa_backup_codes) ? user.mfa_backup_codes.length : 0,
     serverTimeIso: new Date().toISOString()
   });
+});
+
+// 6.7. Administrator Email Configuration & User Email Association Approval Routes (Server-Verified RBAC)
+rootRouter.get(
+  '/system/email-config/admin',
+  authenticateMiddleware,
+  requireRole('Super Administrator', 'Security Administrator', 'Admin'),
+  async (_req: Request, res: Response) => {
+    const out = await emailAuthService.getAdminEmailConfigLive();
+    return res.json({ success: true, ...out });
+  }
+);
+
+rootRouter.post(
+  '/system/email-config/admin',
+  authenticateMiddleware,
+  requireRole('Super Administrator', 'Security Administrator', 'Admin'),
+  async (req: Request, res: Response) => {
+    const originHeader = typeof req.headers['origin'] === 'string' ? req.headers['origin'].trim() : '';
+    const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
+    const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:3000';
+    const appOrigin = (originHeader || `${proto}://${host}`).replace(/\/+$/, '');
+    const transientGmailAccessToken =
+      typeof req.headers['x-gmail-access-token'] === 'string' && req.headers['x-gmail-access-token'].trim().length >= 16
+        ? req.headers['x-gmail-access-token'].trim()
+        : undefined;
+
+    const rawEmail =
+      typeof req.body?.email === 'string'
+        ? req.body.email.trim()
+        : typeof req.body?.configuredEmail === 'string'
+        ? req.body.configuredEmail.trim()
+        : undefined;
+
+    const out = await emailAuthService.requestAdminEmailVerificationOrChange({
+      adminUser: req.user!,
+      rawEmail,
+      appOrigin,
+      transientGmailAccessToken
+    });
+
+    if (!out.success) {
+      return res.status(out.status || 400).json({
+        success: false,
+        error: out.error,
+        config: out.config,
+        providerStatus: out.providerStatus,
+        verificationEmailSent: Boolean(out.verificationEmailSent),
+        deliveryError: out.deliveryError
+      });
+    }
+
+    await AdminAuditService.record(
+      expressD1Adapter,
+      {
+        actorUsername: req.user!.username,
+        category: 'ADMIN_EMAIL',
+        action: 'ADMIN_EMAIL_VERIFICATION_OR_CHANGE_REQUESTED',
+        outcome: out.verificationEmailSent ? 'ALLOW' : 'DENY',
+        ipAddress: req.ip,
+        details: {
+          configuredEmail: out.config?.configuredEmail,
+          verificationEmailSent: Boolean(out.verificationEmailSent),
+          provider: out.provider
+        }
+      },
+      expressAuditForwarder
+    );
+
+    return res.json({
+      success: true,
+      config: out.config,
+      providerStatus: out.providerStatus,
+      verificationEmailSent: out.verificationEmailSent,
+      provider: out.provider,
+      providerMessageId: out.providerMessageId,
+      message: `Ownership verification email dispatched to ${out.config?.configuredEmail}. Verify via the link to activate Administrator Email MFA.`
+    });
+  }
+);
+
+rootRouter.post(
+  '/system/email-config/admin/direct-activate',
+  authenticateMiddleware,
+  requireRole('Super Administrator', 'Security Administrator', 'Admin'),
+  async (req: Request, res: Response) => {
+    const rawEmail =
+      typeof req.body?.email === 'string'
+        ? req.body.email.trim()
+        : typeof req.body?.configuredEmail === 'string'
+        ? req.body.configuredEmail.trim()
+        : undefined;
+    const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : undefined;
+    const adminSessionId = req.adminSessionId || req.header('X-Admin-Session-ID')?.trim();
+    const appOrigin =
+      (req.headers.origin as string | undefined) || `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
+    const transientGmailAccessToken = req.header('X-Gmail-Access-Token')?.trim() || undefined;
+
+    const out = await emailAuthService.directActivateAdminEmail({
+      adminUser: req.user!,
+      rawEmail,
+      currentPassword,
+      adminSessionId,
+      appOrigin,
+      transientGmailAccessToken,
+      ipAddress: req.ip
+    });
+    if (!out.success) {
+      return res.status(out.status || 400).json({
+        success: false,
+        ...(out.errorCode ? { errorCode: out.errorCode } : {}),
+        error: out.error,
+        config: out.config,
+        providerStatus: out.providerStatus,
+        verificationEmailSent: Boolean(out.verificationEmailSent)
+      });
+    }
+    await AdminAuditService.record(
+      expressD1Adapter,
+      {
+        actorUsername: req.user!.username,
+        category: 'ADMIN_EMAIL',
+        action: 'ADMIN_EMAIL_DIRECT_LINK_DISPATCHED',
+        outcome: 'ALLOW',
+        ipAddress: req.ip,
+        details: { configuredEmail: out.config?.configuredEmail, expiresInSeconds: out.expiresInSeconds || 600 }
+      },
+      expressAuditForwarder
+    );
+    return res.json({
+      success: true,
+      config: out.config,
+      providerStatus: out.providerStatus,
+      verificationEmailSent: true,
+      provider: out.provider,
+      providerMessageId: out.providerMessageId,
+      expiresInSeconds: out.expiresInSeconds || 600,
+      message: `Single-use 10-minute verification link dispatched to [${out.config?.configuredEmail}]. Open that link to activate Administrator Email MFA.`
+    });
+  }
+);
+
+rootRouter.post(
+  '/system/users/:username/renew-email-permission',
+  authenticateMiddleware,
+  requireRole('Super Administrator', 'Security Administrator', 'Admin'),
+  (req: Request, res: Response) => {
+    const durationDays = req.body?.durationDays !== undefined ? Number(req.body.durationDays) : 21;
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+    const out = emailAuthService.renewUserMonthlyEmailPermission({
+      targetUsername: req.params.username,
+      adminUser: req.user!,
+      durationDays,
+      reason,
+      ipAddress: req.ip
+    });
+    if (!out.success) {
+      return res.status(out.status || 400).json({ success: false, error: out.error });
+    }
+    return res.json({
+      success: true,
+      user: out.user,
+      expiresAt: out.expiresAt,
+      message: `Renewed 21-day personal email MFA permission for [${out.user?.username}] until ${out.expiresAt}.`
+    });
+  }
+);
+
+rootRouter.get(
+  '/system/email-requests',
+  authenticateMiddleware,
+  requireRole('Super Administrator', 'Security Administrator', 'Admin'),
+  (req: Request, res: Response) => {
+    const status = typeof req.query?.status === 'string' ? req.query.status : 'ALL';
+    const requests = emailAuthService.listEmailAssociationRequests({ status });
+    return res.json({ success: true, requests });
+  }
+);
+
+rootRouter.post(
+  '/system/email-requests/:id/approve',
+  authenticateMiddleware,
+  requireRole('Super Administrator', 'Security Administrator', 'Admin'),
+  (req: Request, res: Response) => {
+    const out = emailAuthService.reviewEmailAssociationRequest({
+      requestId: req.params.id,
+      action: 'APPROVE',
+      adminUser: req.user!,
+      reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+      ipAddress: req.ip
+    });
+    if (!out.success) {
+      return res.status(out.status || 400).json({ success: false, error: out.error });
+    }
+    return res.json({
+      success: true,
+      request: out.request,
+      message: `Approved authentication email [${out.request?.requested_email}] for [${out.request?.username}].`
+    });
+  }
+);
+
+rootRouter.post(
+  '/system/email-requests/:id/reject',
+  authenticateMiddleware,
+  requireRole('Super Administrator', 'Security Administrator', 'Admin'),
+  (req: Request, res: Response) => {
+    const out = emailAuthService.reviewEmailAssociationRequest({
+      requestId: req.params.id,
+      action: 'REJECT',
+      adminUser: req.user!,
+      reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+      ipAddress: req.ip
+    });
+    if (!out.success) {
+      return res.status(out.status || 400).json({ success: false, error: out.error });
+    }
+    return res.json({
+      success: true,
+      request: out.request,
+      message: `Rejected authentication email request [${out.request?.id}] for [${out.request?.username}]. Existing account factors preserved.`
+    });
+  }
+);
+
+rootRouter.get('/system/email-delivery-logs', authenticateMiddleware, (req: Request, res: Response) => {
+  const limit = Math.min(200, Math.max(1, parseInt(String(req.query?.limit || '50'), 10) || 50));
+  const records = emailAuthService.getEmailDeliveryLogs(req.user!, limit);
+  return res.json({ success: true, records });
 });
 
 // 7. Session Revocation Routes
@@ -774,8 +1194,24 @@ rootRouter.post('/security/rate-limit-drill', authenticateMiddleware, async (req
 rootRouter.post('/register', authController.register);
 rootRouter.post('/login', loginRateLimitMiddleware, authController.login);
 rootRouter.post('/auth/mfa/verify', authController.verifyMfa);
+rootRouter.post('/auth/mfa/email/send', authController.sendEmailMfaOtp);
 rootRouter.post('/auth/mfa/enroll-challenge', authController.enrollChallenge);
+rootRouter.post('/auth/mfa/dispatch-payload', authController.prepareGmailDispatch);
+rootRouter.post('/auth/mfa/gmail-dispatch-audit', authController.gmailDispatchAudit);
 rootRouter.post('/auth/mfa/setup', authenticateMiddleware, authController.setupMfa);
+rootRouter.post('/auth/mfa/totp/enroll-start', authenticateMiddleware, authController.startTotpEnrollment);
+rootRouter.post('/auth/mfa/totp/confirm', authenticateMiddleware, authController.confirmTotpEnrollment);
+rootRouter.post('/auth/mfa/totp/import', authenticateMiddleware, authController.importTotpSecret);
+rootRouter.post('/auth/mfa/totp/remove', authenticateMiddleware, authController.removeTotpFactor);
+rootRouter.post('/auth/mfa/recovery/regenerate', authenticateMiddleware, authController.regenerateRecoveryCodes);
+rootRouter.post('/auth/mfa/recovery/notify-admin', authenticateMiddleware, authController.notifyAdminRecovery);
+rootRouter.post('/auth/email/verify-ownership', authController.verifyEmailOwnership);
+rootRouter.get('/auth/email/verify-ownership', authController.verifyEmailOwnership);
+rootRouter.get('/auth/email/status', authenticateMiddleware, authController.getMyEmailStatus);
+rootRouter.post('/auth/email/change-request', authenticateMiddleware, authController.requestEmailChange);
+rootRouter.post('/auth/email/request-monthly-renewal', authenticateMiddleware, authController.requestMonthlyEmailRenewal);
+rootRouter.post('/auth/email/resend-verification', authenticateMiddleware, authController.resendEmailVerification);
+rootRouter.get('/auth/email/provider-status', authController.getEmailProviderStatus);
 
 rootRouter.post('/auth/mfa/send-sms', (req: Request, res: Response) => {
   return res.status(501).json({
@@ -796,10 +1232,27 @@ rootRouter.all('/:route', authenticateMiddleware, async (req: Request, res: Resp
     throw new Error('Simulated hardware security module (HSM) decryption timeout in verification pipeline');
   }
 
-  // Evaluate invocation through verification service (audit recorded inside Step 14 of pipeline)
   const rawToken = req.headers.authorization?.startsWith('Bearer ')
     ? req.headers.authorization.slice(7).trim()
     : undefined;
+  const sessionEpoch = req.session?.revocation_epoch;
+  const adminSessionId = req.adminSessionId || req.header('X-Admin-Session-ID')?.trim();
+
+  const preEpochCheck = verificationService.verifySessionEpochContext({
+    token: rawToken,
+    sessionEpoch,
+    adminSessionId
+  });
+  if (!preEpochCheck.valid) {
+    return res.status(401).json({
+      success: false,
+      revoked: true,
+      errorCode: preEpochCheck.errorCode || 'ADMIN_SESSION_REVOKED',
+      error: preEpochCheck.error || 'Session revoked or superseded by global panic epoch.',
+      currentEpoch: preEpochCheck.currentEpoch
+    });
+  }
+
   const verdict = verificationService.evaluateInvocation({
     user,
     targetFunction: path,
@@ -809,6 +1262,21 @@ rootRouter.all('/:route', authenticateMiddleware, async (req: Request, res: Resp
     ipAddress: req.ip,
     timerStart
   });
+
+  const postEpochCheck = verificationService.verifySessionEpochContext({
+    token: rawToken,
+    sessionEpoch,
+    adminSessionId
+  });
+  if (!postEpochCheck.valid) {
+    return res.status(401).json({
+      success: false,
+      revoked: true,
+      errorCode: postEpochCheck.errorCode || 'ADMIN_SESSION_REVOKED',
+      error: postEpochCheck.error || 'Session invalidated immediately prior to operational execution.',
+      currentEpoch: postEpochCheck.currentEpoch
+    });
+  }
 
   const latencyMs = verdict.verificationLatencyMs;
   res.setHeader('X-Verification-Latency-MS', latencyMs.toString());

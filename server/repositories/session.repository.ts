@@ -12,6 +12,18 @@ class SessionRepository {
     }
   }
 
+  public getCurrentGlobalEpoch(): number {
+    try {
+      const cfg = db
+        .prepare("SELECT panic_revocation_epoch FROM admin_perimeter_config WHERE id = 'primary' LIMIT 1")
+        .first<{ panic_revocation_epoch?: number }>();
+      const parsed = Number(cfg?.panic_revocation_epoch || 1);
+      return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : 1;
+    } catch {
+      return 1;
+    }
+  }
+
   public createSession(data: {
     userId: string;
     username: string;
@@ -24,17 +36,19 @@ class SessionRepository {
     const id = `sess_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
     const nowIso = new Date().toISOString();
     const expiresAt = new Date(Date.now() + data.expiresInSeconds * 1000).toISOString();
+    const revocationEpoch = this.getCurrentGlobalEpoch();
 
     // 1. Insert into sessions table (Normalized D1 Schema)
     try {
       db.prepare(
         `INSERT OR REPLACE INTO sessions (
-          id, user_id, session_token, status, ip_address, user_agent, created_at, expires_at
-        ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?)`
+          id, user_id, session_token, status, revocation_epoch, ip_address, user_agent, created_at, expires_at
+        ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?)`
       ).bind(
         id,
         data.userId,
         data.token,
+        revocationEpoch,
         data.ipAddress || '127.0.0.1',
         data.userAgent || 'Enterprise Security Client',
         nowIso,
@@ -48,13 +62,14 @@ class SessionRepository {
     try {
       db.prepare(
         `INSERT OR REPLACE INTO active_sessions (
-          id, token, username, role, created_at, expires_at, revoked
-        ) VALUES (?, ?, ?, ?, ?, ?, 0)`
+          id, token, username, role, revocation_epoch, created_at, expires_at, revoked
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)`
       ).bind(
         id,
         data.token,
         data.username,
         data.role,
+        revocationEpoch,
         nowIso,
         expiresAt
       ).run();
@@ -69,6 +84,7 @@ class SessionRepository {
       role: data.role,
       session_token: data.token,
       status: 'active',
+      revocation_epoch: revocationEpoch,
       ip_address: data.ipAddress,
       user_agent: data.userAgent,
       created_at: nowIso,
@@ -107,6 +123,7 @@ class SessionRepository {
       role: (aRow?.role as UserRoleType) || 'Developer',
       session_token: token,
       status,
+      revocation_epoch: Number(aRow?.revocation_epoch ?? sRow?.revocation_epoch ?? 1),
       ip_address: sRow?.ip_address,
       user_agent: sRow?.user_agent,
       created_at: sRow?.created_at || aRow?.created_at || new Date().toISOString(),

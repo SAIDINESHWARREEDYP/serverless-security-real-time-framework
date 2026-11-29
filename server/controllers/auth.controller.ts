@@ -1,10 +1,30 @@
 import { Request, Response } from 'express';
 import { authService } from '../services/auth.service.ts';
+import { emailAuthService } from '../services/emailAuth.service.ts';
+import {
+  getEmailProviderStatus,
+  getLiveEmailProviderStatus,
+  normalizeAndValidateEmail
+} from '../services/emailDelivery.service.ts';
 import { userRepository } from '../repositories/user.repository.ts';
 import { validateUsername, validatePassword, validateTotpCode } from '../validators/auth.validator.ts';
 import { auditRepository } from '../repositories/audit.repository.ts';
-
+import { verifyJwt } from '../utils/crypto.ts';
 import { policyRepository } from '../repositories/policy.repository.ts';
+
+function getAppOrigin(req: Request): string {
+  const origin = typeof req.headers['origin'] === 'string' ? req.headers['origin'].trim() : '';
+  if (origin) return origin.replace(/\/+$/, '');
+  const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
+  const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:3000';
+  return `${proto}://${host}`.replace(/\/+$/, '');
+}
+
+function extractTransientGmailToken(req: Request): string | undefined {
+  const raw = req.headers['x-gmail-access-token'];
+  if (typeof raw === 'string' && raw.trim().length >= 16) return raw.trim();
+  return undefined;
+}
 
 export const authController = {
   async login(req: Request, res: Response) {
@@ -98,17 +118,28 @@ export const authController = {
         username: result.user?.username,
         role: result.user?.role,
         phoneMasked: result.phoneMasked,
-        emailMasked: result.emailMasked,
-        methods: result.methods || ['backup_code', 'authenticator'],
+        emailMasked: result.emailMasked || null,
+        emailMfaAvailable: Boolean(result.emailMfaAvailable),
+        ...(result.emailMfaUnavailableReason ? { emailMfaUnavailableReason: result.emailMfaUnavailableReason } : {}),
+        authEmailApprovalExpiresAt: result.authEmailApprovalExpiresAt || null,
+        authEmailMonthlyExpired: Boolean(result.authEmailMonthlyExpired),
+        totpAvailable: Boolean(result.totpAvailable),
+        totpEnrolled: Boolean(result.totpEnrolled),
+        ...(result.adminSecretConfigured !== undefined ? { adminSecretConfigured: Boolean(result.adminSecretConfigured) } : {}),
+        providerStatus: result.providerStatus,
+        methods: result.methods || ['authenticator', 'backup_code'],
         preferredMethod: result.preferredMethod || 'backup_code',
         recoveryCodesRemaining: result.recoveryCodesRemaining ?? 0,
+        recoveryCodesExpiresAt: result.recoveryCodesExpiresAt || null,
         attemptsLeft: result.attemptsLeft,
         serverTime: nowMs,
         stepSeconds: 30,
         user: result.user,
-        message: result.enrollmentRequired
-          ? 'Password verified. First-time MFA setup required — generate and confirm a single-use recovery code (no phone needed) or pair an Authenticator app.'
-          : 'Password verified. Enter a single-use recovery code or 6-digit Authenticator TOTP code.'
+        message: result.emailMfaAvailable
+          ? 'Password verified. Choose Email Verification (click OK to send your code), Authenticator App, or Recovery Code.'
+          : result.enrollmentRequired
+          ? 'Password verified. First-time MFA setup required — pair an Authenticator app or confirm a single-use recovery code.'
+          : 'Password verified. Enter a 6-digit Authenticator TOTP code or single-use recovery code.'
       });
     }
 
@@ -128,9 +159,15 @@ export const authController = {
       return res.status(400).json({ success: false, error: 'Missing mfaChallengeId.' });
     }
 
-    const codeCheck = validateTotpCode(code);
-    if (!codeCheck.valid) {
-      return res.status(400).json({ success: false, error: codeCheck.error });
+    if (method === 'admin_secret') {
+      if (typeof code !== 'string' || !code.trim()) {
+        return res.status(400).json({ success: false, error: 'Administrator secret code is required.' });
+      }
+    } else {
+      const codeCheck = validateTotpCode(code);
+      if (!codeCheck.valid) {
+        return res.status(400).json({ success: false, error: codeCheck.error });
+      }
     }
 
     const ipAddress = req.ip || req.socket.remoteAddress || '127.0.0.1';
@@ -146,8 +183,9 @@ export const authController = {
     });
 
     if (!result.success) {
-      return res.status(401).json({
+      return res.status(result.statusCode || 401).json({
         success: false,
+        ...(result.errorCode ? { errorCode: result.errorCode } : {}),
         error: result.error,
         attemptsLeft: result.attemptsLeft
       });
@@ -205,8 +243,358 @@ export const authController = {
     });
   },
 
+  async prepareGmailDispatch(req: Request, res: Response) {
+    const challengeId = String(req.body?.mfaChallengeId || req.body?.mfaSessionId || '').trim();
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : undefined;
+    const includeRecoveryCodes = req.body?.includeRecoveryCodes !== false;
+    const forceRefreshRecoveryCodes = Boolean(req.body?.forceRefreshRecoveryCodes);
+
+    const out = authService.prepareGmailDispatch({
+      mfaChallengeId: challengeId,
+      username,
+      includeRecoveryCodes,
+      forceRefreshRecoveryCodes
+    });
+
+    if (!out.success) {
+      return res.status(out.status || 400).json({ success: false, error: out.error });
+    }
+
+    return res.json(out);
+  },
+
+  async gmailDispatchAudit(req: Request, res: Response) {
+    let authenticatedUsername = req.user?.username;
+    if (!authenticatedUsername) {
+      const authHeader = req.headers['authorization'];
+      if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+        const verified = verifyJwt(authHeader.slice(7).trim());
+        if (verified.valid && verified.claims?.username) {
+          authenticatedUsername = verified.claims.username;
+        }
+      }
+    }
+
+    const challengeId = typeof req.body?.mfaChallengeId === 'string' ? req.body.mfaChallengeId.trim() : undefined;
+    const recipientEmail = typeof req.body?.recipientEmail === 'string' && req.body.recipientEmail.trim()
+      ? req.body.recipientEmail.trim()
+      : 'saidineshreddyp255@gmail.com';
+    const deliveryStatus = req.body?.deliveryStatus === 'FAILED' ? 'FAILED' : 'SENT';
+    const deliveryMode = typeof req.body?.deliveryMode === 'string' && req.body.deliveryMode.trim()
+      ? req.body.deliveryMode.trim()
+      : 'recovery_and_totp';
+    const gmailMessageId = typeof req.body?.gmailMessageId === 'string' ? req.body.gmailMessageId.trim() : undefined;
+    const errorDetail = typeof req.body?.errorDetail === 'string' ? req.body.errorDetail.trim().slice(0, 180) : undefined;
+
+    const out = authService.recordGmailDispatchAudit({
+      mfaChallengeId: challengeId,
+      authenticatedUsername,
+      recipientEmail,
+      deliveryStatus,
+      deliveryMode,
+      gmailMessageId,
+      errorDetail
+    });
+
+    if (!out.success) {
+      return res.status(out.status || 401).json({ success: false, error: out.error });
+    }
+
+    return res.json({ success: true });
+  },
+
+  async sendEmailMfaOtp(req: Request, res: Response) {
+    const challengeId = String(req.body?.mfaChallengeId || req.body?.mfaSessionId || '').trim();
+    const username = typeof req.body?.username === 'string' ? req.body.username.trim() : undefined;
+    const idempotencyKey = typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : undefined;
+    const transientGmailAccessToken = extractTransientGmailToken(req);
+
+    const out = await emailAuthService.sendLoginEmailOtp({
+      mfaChallengeId: challengeId,
+      username,
+      idempotencyKey,
+      transientGmailAccessToken
+    });
+
+    if (!out.success) {
+      return res.status(out.status || 400).json({
+        success: false,
+        deliveryStatus: out.deliveryStatus,
+        error: out.error,
+        provider: out.provider,
+        providerErrorCode: out.providerErrorCode,
+        maskedEmail: out.maskedEmail,
+        retryAfterSeconds: out.retryAfterSeconds
+      });
+    }
+
+    return res.json({
+      success: true,
+      deliveryStatus: out.deliveryStatus,
+      provider: out.provider,
+      providerMessageId: out.providerMessageId,
+      maskedEmail: out.maskedEmail,
+      expiresInSeconds: out.expiresInSeconds,
+      cooldownSeconds: out.cooldownSeconds ?? 30,
+      idempotentReplay: Boolean(out.idempotentReplay),
+      message: `Single-use 6-digit verification code accepted for delivery to ${out.maskedEmail}.`
+    });
+  },
+
+  async verifyEmailOwnership(req: Request, res: Response) {
+    const token = String(req.body?.token || req.query?.token || '').trim();
+    const out = emailAuthService.verifyOwnershipToken(token);
+    if (!out.success) {
+      return res.status(out.status || 400).json({ success: false, error: out.error });
+    }
+    return res.json({
+      success: true,
+      requestType: out.requestType,
+      username: out.username,
+      maskedEmail: out.maskedEmail,
+      requiresAdminApproval: out.requiresAdminApproval,
+      message: out.requiresAdminApproval
+        ? `Ownership verified for ${out.maskedEmail}. An Administrator must now approve your email before Email MFA is enabled.`
+        : `Administrator email ownership verified for ${out.maskedEmail}. Email MFA is now active.`
+    });
+  },
+
+  async getMyEmailStatus(req: Request, res: Response) {
+    if (!req.user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+    const status = await emailAuthService.getUserEmailStatusLive(req.user.id);
+    if (!status) return res.status(404).json({ success: false, error: 'User identity not found.' });
+    return res.json({ success: true, ...status });
+  },
+
+  async requestEmailChange(req: Request, res: Response) {
+    if (!req.user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+    const rawEmail = String(req.body?.email || req.body?.authEmail || req.body?.authenticationEmail || '').trim();
+    if (!rawEmail) {
+      return res.status(400).json({ success: false, error: 'New authentication email address is required.' });
+    }
+
+    const out = await emailAuthService.submitEmailAssociationRequest({
+      userId: req.user.id,
+      username: req.user.username,
+      rawEmail,
+      requestType: 'CHANGE',
+      appOrigin: getAppOrigin(req),
+      transientGmailAccessToken: extractTransientGmailToken(req)
+    });
+
+    if (!out.success) {
+      return res.status(out.status || 400).json({ success: false, error: out.error });
+    }
+
+    return res.json({
+      success: true,
+      request: out.request,
+      verificationEmailSent: out.verificationEmailSent,
+      provider: out.provider,
+      providerMessageId: out.providerMessageId,
+      deliveryError: out.deliveryError,
+      message: out.verificationEmailSent
+        ? 'Email change requested. Verify ownership via the link sent to your new email, then await Administrator approval.'
+        : 'Email change request recorded, but verification email could not be dispatched yet. Check email provider configuration and resend.'
+    });
+  },
+
+  async resendEmailVerification(req: Request, res: Response) {
+    if (!req.user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+    const requestId = typeof req.body?.requestId === 'string' ? req.body.requestId.trim() : undefined;
+    const out = await emailAuthService.resendUserOwnershipVerification({
+      userId: req.user.id,
+      requestId,
+      appOrigin: getAppOrigin(req),
+      transientGmailAccessToken: extractTransientGmailToken(req)
+    });
+
+    if (!out.success) {
+      return res.status(out.status || 400).json({
+        success: false,
+        error: out.error,
+        provider: out.provider,
+        providerErrorCode: out.providerErrorCode
+      });
+    }
+
+    return res.json({
+      success: true,
+      provider: out.provider,
+      providerMessageId: out.providerMessageId,
+      maskedEmail: out.maskedEmail,
+      message: `Ownership verification link resent to ${out.maskedEmail}.`
+    });
+  },
+
+  async requestMonthlyEmailRenewal(req: Request, res: Response) {
+    if (!req.user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 240) : undefined;
+    const out = emailAuthService.requestMonthlyEmailRenewal({
+      userId: req.user.id,
+      reason
+    });
+    if (!out.success) {
+      return res.status(out.status || 400).json({ success: false, error: out.error });
+    }
+    return res.json({
+      success: true,
+      request: out.request,
+      message: 'Monthly email MFA renewal request submitted to SecOps Administrator.'
+    });
+  },
+
+  async getEmailProviderStatus(_req: Request, res: Response) {
+    return res.json({
+      success: true,
+      providerStatus: await getLiveEmailProviderStatus()
+    });
+  },
+
+  async startTotpEnrollment(req: Request, res: Response) {
+    if (!req.user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+    const currentPassword = String(req.body?.currentPassword || req.body?.password || '');
+    const out = emailAuthService.startTotpEnrollment({
+      userId: req.user.id,
+      currentPassword
+    });
+    if (!out.success) {
+      return res.status(out.status || 400).json({ success: false, error: out.error });
+    }
+    return res.json({
+      success: true,
+      enrollmentId: out.enrollmentId,
+      secret: out.secret,
+      provisioningUri: out.provisioningUri,
+      issuer: out.issuer,
+      expiresInSeconds: out.expiresInSeconds
+    });
+  },
+
+  async confirmTotpEnrollment(req: Request, res: Response) {
+    if (!req.user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+    const enrollmentId = String(req.body?.enrollmentId || '').trim();
+    const code = String(req.body?.code || '').trim();
+    if (!enrollmentId) {
+      return res.status(400).json({ success: false, error: 'enrollmentId is required.' });
+    }
+    const out = emailAuthService.confirmTotpEnrollment({
+      userId: req.user.id,
+      enrollmentId,
+      code
+    });
+    if (!out.success) {
+      return res.status(out.status || 400).json({ success: false, error: out.error });
+    }
+    return res.json({
+      success: true,
+      user: out.user,
+      message: 'Authenticator app confirmed and enabled for your account.'
+    });
+  },
+
+  async importTotpSecret(req: Request, res: Response) {
+    if (!req.user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+    const currentPassword = String(req.body?.currentPassword || req.body?.password || '');
+    const secret = String(req.body?.secret || '').trim();
+    const code = String(req.body?.code || '').trim();
+    if (!secret) {
+      return res.status(400).json({ success: false, error: 'TOTP secret key is required.' });
+    }
+    const out = emailAuthService.importTotpSecret({
+      userId: req.user.id,
+      currentPassword,
+      secret,
+      code
+    });
+    if (!out.success) {
+      return res.status(out.status || 400).json({ success: false, error: out.error });
+    }
+    return res.json({
+      success: true,
+      user: out.user,
+      message: 'Authenticator TOTP secret imported and activated for your account.'
+    });
+  },
+
+  async removeTotpFactor(req: Request, res: Response) {
+    if (!req.user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+    const currentPassword = String(req.body?.currentPassword || req.body?.password || '');
+    const out = emailAuthService.removeTotpFactor({
+      userId: req.user.id,
+      currentPassword
+    });
+    if (!out.success) {
+      return res.status(out.status || 400).json({ success: false, error: out.error });
+    }
+    return res.json({
+      success: true,
+      user: out.user,
+      message: 'Authenticator TOTP factor removed. You may re-enroll anytime with password reauthentication.'
+    });
+  },
+
+  async regenerateRecoveryCodes(req: Request, res: Response) {
+    if (!req.user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+    const currentPassword = String(req.body?.currentPassword || req.body?.password || '');
+    const out = emailAuthService.regenerateRecoveryCodesWithPassword({
+      userId: req.user.id,
+      currentPassword
+    });
+    if (!out.success) {
+      return res.status(out.status || 400).json({ success: false, error: out.error });
+    }
+    return res.json({
+      success: true,
+      recoveryCodes: out.plaintextCodes,
+      codesCount: out.codesCount ?? 7,
+      expiresAt: out.expiresAt,
+      expiresInHours: out.expiresInHours ?? 24,
+      expiresInSeconds: out.expiresInSeconds ?? 86400,
+      message: 'Generated 7 new single-use recovery codes (valid for 24 hours). Store them offline — they will never be shown again or emailed.'
+    });
+  },
+
+  async notifyAdminRecovery(req: Request, res: Response) {
+    if (!req.user) return res.status(401).json({ success: false, error: 'Unauthorized' });
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+    const out = await emailAuthService.notifyAdminRecoveryAccess({
+      userId: req.user.id,
+      reason,
+      transientGmailAccessToken: extractTransientGmailToken(req)
+    });
+    if (!out.success) {
+      return res.status(out.status || 400).json({
+        success: false,
+        deliveryStatus: out.deliveryStatus,
+        error: out.error,
+        provider: out.provider,
+        providerErrorCode: out.providerErrorCode,
+        adminEmailMasked: out.adminEmailMasked,
+        retryAfterSeconds: out.retryAfterSeconds
+      });
+    }
+    return res.json({
+      success: true,
+      deliveryStatus: out.deliveryStatus,
+      provider: out.provider,
+      providerMessageId: out.providerMessageId,
+      adminEmailMasked: out.adminEmailMasked,
+      remainingCodes: out.remainingCodes,
+      expiresAt: out.expiresAt,
+      message: `Recovery status notification sent to Administrator (${out.adminEmailMasked}).`
+    });
+  },
+
   async register(req: Request, res: Response) {
     const { username, password, role, department, requestJustification } = req.body;
+    const rawAuthEmail =
+      typeof req.body?.authEmail === 'string'
+        ? req.body.authEmail.trim()
+        : typeof req.body?.authenticationEmail === 'string'
+        ? req.body.authenticationEmail.trim()
+        : '';
+
     const userCheck = validateUsername(username);
     if (!userCheck.valid) {
       return res.status(400).json({ error: userCheck.error });
@@ -232,6 +620,20 @@ export const authController = {
       return res.status(409).json({ error: `Identity [${username}] already exists in database.` });
     }
 
+    let normalizedAuthEmail: string | null = null;
+    if (rawAuthEmail) {
+      const emailCheck = normalizeAndValidateEmail(rawAuthEmail);
+      if (!emailCheck.valid || !emailCheck.normalized) {
+        return res.status(400).json({ error: emailCheck.error || 'Invalid Authentication Email address.' });
+      }
+      normalizedAuthEmail = emailCheck.normalized;
+
+      const avail = emailAuthService.checkEmailAvailability(normalizedAuthEmail, '__new_user__');
+      if (!avail.available) {
+        return res.status(avail.status || 409).json({ error: avail.error });
+      }
+    }
+
     const policy = policyRepository.getPolicy();
     const initialStatus = policy.requireAdminApprovalForNewLogins ? 'PENDING_APPROVAL' : 'APPROVED';
 
@@ -254,15 +656,37 @@ export const authController = {
       event_type: 'USER_REGISTERED'
     });
 
+    let emailAssociation: any = null;
+    if (normalizedAuthEmail) {
+      const assocOut = await emailAuthService.submitEmailAssociationRequest({
+        userId: user.id,
+        username: user.username,
+        rawEmail: normalizedAuthEmail,
+        requestType: 'INITIAL',
+        appOrigin: getAppOrigin(req),
+        transientGmailAccessToken: extractTransientGmailToken(req)
+      });
+      emailAssociation = {
+        requested: true,
+        approvalStatus: assocOut.request?.approval_status || 'PENDING',
+        ownershipVerified: false,
+        verificationEmailSent: Boolean(assocOut.verificationEmailSent),
+        provider: assocOut.provider,
+        providerMessageId: assocOut.providerMessageId,
+        ...(assocOut.deliveryError ? { deliveryError: assocOut.deliveryError } : {})
+      };
+    }
+
     return res.json({
       success: true,
       pendingApproval: initialStatus === 'PENDING_APPROVAL',
       status: initialStatus,
       user: userRepository.sanitize(user),
       mfaEnrollment,
+      ...(emailAssociation ? { emailAssociation } : {}),
       message: initialStatus === 'PENDING_APPROVAL'
-        ? `Account [${user.username}] registered and queued at Zero-Trust Gate awaiting Administrator approval. Save your Authenticator QR & recovery codes now.`
-        : `Account [${user.username}] registered successfully! Pair your Authenticator app below before signing in.`
+        ? `Account [${user.username}] registered and queued at Zero-Trust Gate awaiting Administrator approval.${normalizedAuthEmail ? ' Check your authentication email for the ownership verification link.' : ''}`
+        : `Account [${user.username}] registered successfully!${normalizedAuthEmail ? ' Verify your authentication email ownership link and await Admin email approval to enable Email MFA.' : ''}`
     });
   },
 
@@ -385,9 +809,13 @@ export const authController = {
 
   async getMe(req: Request, res: Response) {
     if (!req.user) return res.status(401).json({ error: 'Unauthorized' });
+    const sanitized = userRepository.sanitize(req.user);
     return res.json({
       success: true,
-      user: userRepository.sanitize(req.user),
+      user: {
+        ...sanitized,
+        auth_email: req.user.auth_email || null
+      },
       session: req.session ? {
         id: req.session.id,
         created_at: req.session.created_at,

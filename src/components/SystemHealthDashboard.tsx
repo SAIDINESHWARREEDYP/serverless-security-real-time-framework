@@ -39,15 +39,23 @@ import {
   HardDrive,
   Gauge,
   Cpu,
-  Grid
+  Grid,
+  Calendar
 } from 'lucide-react';
-import { User, SecurityAuditLog, SecurityPolicyConfig, RealtimeTelemetrySnapshot } from '../types.ts';
+import {
+  User,
+  SecurityAuditLog,
+  SecurityPolicyConfig,
+  RealtimeTelemetrySnapshot,
+  DailyActivityPoint
+} from '../types.ts';
 import { useTheme } from '../context/ThemeContext.tsx';
 import { ThreatHeatmap } from './ThreatHeatmap.tsx';
 
 interface SystemHealthDashboardProps {
   users: User[];
   logs: SecurityAuditLog[];
+  dailyActivitySeries?: DailyActivityPoint[];
   policyConfig?: SecurityPolicyConfig;
   realtimeTelemetry?: RealtimeTelemetrySnapshot;
   userRole?: string;
@@ -93,6 +101,7 @@ const CustomChartTooltip = ({ active, payload, label, isLight }: any) => {
 export const SystemHealthDashboard: React.FC<SystemHealthDashboardProps> = ({
   users,
   logs,
+  dailyActivitySeries,
   policyConfig,
   realtimeTelemetry,
   userRole,
@@ -103,9 +112,9 @@ export const SystemHealthDashboard: React.FC<SystemHealthDashboardProps> = ({
   const isLight = theme === 'light';
   const chartGridStroke = isLight ? '#e2e8f0' : '#1e2e4a';
   const chartAxisStroke = isLight ? '#cbd5e1' : '#223452';
-  const chartTextFill = isLight ? '#475569' : '#64748b';
+  const chartTextFill = isLight ? '#475569' : '#94a3b8';
 
-  const [activeView, setActiveView] = useState<'both' | 'heatmap' | 'trend' | 'latency' | 'frequency' | 'risk'>('both');
+  const [activeView, setActiveView] = useState<'both' | 'daily' | 'heatmap' | 'trend' | 'latency' | 'frequency' | 'risk'>('both');
   const [latencyMetricFilter, setLatencyMetricFilter] = useState<'ALL' | 'PIPELINE' | 'D1_PERSISTENCE'>('ALL');
   const [timeResolution, setTimeResolution] = useState<'chronological' | 'hourly'>('chronological');
   const [userSearchQuery, setUserSearchQuery] = useState('');
@@ -524,6 +533,66 @@ export const SystemHealthDashboard: React.FC<SystemHealthDashboardProps> = ({
     return { currentAvg, peak, min, criticalCount, trend };
   }, [riskTrendData, maxThreshold]);
 
+  // 6. Last 7 Days Daily Active Sessions & Blocked Requests (100% DB-backed when overview telemetry supplied; deterministic UTC fallback from logs)
+  const sevenDayActivityData = useMemo<DailyActivityPoint[]>(() => {
+    if (Array.isArray(dailyActivitySeries) && dailyActivitySeries.length > 0) {
+      return dailyActivitySeries;
+    }
+
+    const fmt = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+    const now = new Date();
+    const buckets: DailyActivityPoint[] = [];
+    const byDate = new Map<string, DailyActivityPoint>();
+
+    for (let offset = 6; offset >= 0; offset--) {
+      const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - offset));
+      const dateStr = d.toISOString().slice(0, 10);
+      const pt: DailyActivityPoint = {
+        date: dateStr,
+        dayLabel: fmt.format(d),
+        activeSessions: 0,
+        sessionsStarted: 0,
+        blockedRequests: 0,
+        allowedRequests: 0,
+        totalRequests: 0
+      };
+      buckets.push(pt);
+      byDate.set(dateStr, pt);
+    }
+
+    for (const log of logs) {
+      const dayKey = String(log.timestamp || '').slice(0, 10);
+      const pt = byDate.get(dayKey);
+      if (!pt) continue;
+      if (log.status === 'BLOCKED') pt.blockedRequests++;
+      if (log.status === 'ALLOWED') pt.allowedRequests++;
+      pt.totalRequests++;
+    }
+
+    return buckets;
+  }, [dailyActivitySeries, logs]);
+
+  const sevenDayStats = useMemo(() => {
+    const peakActiveSessions = sevenDayActivityData.reduce((m, d) => Math.max(m, d.activeSessions), 0);
+    const totalBlocked7d = sevenDayActivityData.reduce((s, d) => s + d.blockedRequests, 0);
+    const totalRequests7d = sevenDayActivityData.reduce((s, d) => s + d.totalRequests, 0);
+    const todayPoint = sevenDayActivityData[sevenDayActivityData.length - 1];
+    const peakBlockDay = sevenDayActivityData.reduce(
+      (best, cur) => (cur.blockedRequests > best.blockedRequests ? cur : best),
+      sevenDayActivityData[0] || { dayLabel: '—', blockedRequests: 0 }
+    );
+    const hasAnyData = peakActiveSessions > 0 || totalRequests7d > 0;
+    return {
+      peakActiveSessions,
+      todayActiveSessions: todayPoint?.activeSessions ?? 0,
+      todayBlocked: todayPoint?.blockedRequests ?? 0,
+      totalBlocked7d,
+      totalRequests7d,
+      peakBlockDayLabel: peakBlockDay.blockedRequests > 0 ? `${peakBlockDay.dayLabel} (${peakBlockDay.blockedRequests})` : 'No blocks',
+      hasAnyData
+    };
+  }, [sevenDayActivityData]);
+
   // Overall metrics summary
   const totalAuditCount = logs.length;
   const totalBlocked = logs.filter((l) => l.status === 'BLOCKED').length;
@@ -695,9 +764,7 @@ export const SystemHealthDashboard: React.FC<SystemHealthDashboardProps> = ({
             </button>
           )}
 
-          <div className={`flex border rounded-xl p-1 text-xs ${
-            isLight ? 'bg-slate-100 border-slate-200' : 'bg-[#090d16] border-[#223452]'
-          }`}>
+          <div className={`ios-segmented-control flex flex-wrap gap-1 rounded-xl p-1 text-xs`}>
             <button
               onClick={() => setActiveView('both')}
               className={`px-3 py-1 rounded-lg transition-all whitespace-nowrap shrink-0 cursor-pointer ${
@@ -711,6 +778,22 @@ export const SystemHealthDashboard: React.FC<SystemHealthDashboardProps> = ({
               }`}
             >
               Unified Dashboard
+            </button>
+            <button
+              id="tab-view-daily-7day"
+              onClick={() => setActiveView('daily')}
+              className={`px-3 py-1 rounded-lg transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+                activeView === 'daily'
+                  ? isLight
+                    ? 'bg-white text-indigo-700 font-bold shadow-xs'
+                    : 'bg-sky-500 text-slate-950 font-bold'
+                  : isLight
+                  ? 'text-slate-600 hover:text-slate-900'
+                  : 'text-[#94a3b8] hover:text-white'
+              }`}
+            >
+              <Calendar className="w-3 h-3 text-sky-400" />
+              <span>7-Day Sessions &amp; Blocks</span>
             </button>
             <button
               id="tab-view-threat-heatmap"
@@ -731,7 +814,7 @@ export const SystemHealthDashboard: React.FC<SystemHealthDashboardProps> = ({
             <button
               id="tab-view-risk-trend-50"
               onClick={() => setActiveView('trend')}
-              className={`px-3 py-1 rounded-lg transition-all flex items-center gap-1.5 ${
+              className={`px-3 py-1 rounded-lg transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
                 activeView === 'trend'
                   ? isLight
                     ? 'bg-white text-blue-700 font-bold shadow-xs'
@@ -746,7 +829,7 @@ export const SystemHealthDashboard: React.FC<SystemHealthDashboardProps> = ({
             </button>
             <button
               onClick={() => setActiveView('latency')}
-              className={`px-3 py-1 rounded-lg transition-all flex items-center gap-1.5 ${
+              className={`px-3 py-1 rounded-lg transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
                 activeView === 'latency'
                   ? isLight
                     ? 'bg-white text-blue-700 font-bold shadow-xs'
@@ -761,7 +844,7 @@ export const SystemHealthDashboard: React.FC<SystemHealthDashboardProps> = ({
             </button>
             <button
               onClick={() => setActiveView('frequency')}
-              className={`px-3 py-1 rounded-lg transition-all ${
+              className={`px-3 py-1 rounded-lg transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                 activeView === 'frequency'
                   ? isLight
                     ? 'bg-white text-blue-700 font-bold shadow-xs'
@@ -775,7 +858,7 @@ export const SystemHealthDashboard: React.FC<SystemHealthDashboardProps> = ({
             </button>
             <button
               onClick={() => setActiveView('risk')}
-              className={`px-3 py-1 rounded-lg transition-all ${
+              className={`px-3 py-1 rounded-lg transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                 activeView === 'risk'
                   ? isLight
                     ? 'bg-white text-blue-700 font-bold shadow-xs'
@@ -923,6 +1006,147 @@ export const SystemHealthDashboard: React.FC<SystemHealthDashboardProps> = ({
 
       {/* Main Charts Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        {/* 7-DAY DAILY ACTIVE SESSIONS & BLOCKED REQUESTS LINE CHART (RECHARTS + PERSISTED DB) */}
+        {(activeView === 'both' || activeView === 'daily') && (
+          <div
+            id="chart-7day-sessions-blocked"
+            className="lg:col-span-12 ios-liquid-glass rounded-2xl p-4 sm:p-5 flex flex-col transition-colors"
+          >
+            <div className={`flex flex-col sm:flex-row sm:items-center justify-between mb-3 border-b pb-2.5 gap-2 ${
+              isLight ? 'border-slate-200' : 'border-[#1c2b42]'
+            }`}>
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-400 shrink-0">
+                  <Calendar className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className={`text-xs font-bold uppercase tracking-wider ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                    7-Day Daily Active Sessions &amp; Blocked Requests
+                  </h3>
+                  <p className="text-[10px] text-slate-400 mt-0.5">
+                    Rolling 7-day UTC correlation from persisted D1 session registry &amp; immutable audit ledger
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-3 text-[11px] font-mono tabular-nums flex-wrap">
+                <span className="flex items-center gap-1.5 text-sky-500 dark:text-sky-400">
+                  <span className="w-2.5 h-2.5 rounded-full bg-sky-500 inline-block" />
+                  Daily Active Sessions
+                </span>
+                <span className="flex items-center gap-1.5 text-rose-500 dark:text-rose-400">
+                  <span className="w-2.5 h-2.5 rounded-full bg-rose-500 inline-block" />
+                  Blocked Requests
+                </span>
+              </div>
+            </div>
+
+            {/* 7-Day Telemetry Summary Strip */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mb-4 tabular-nums">
+              <div className="ios-glass-subcard p-2.5 rounded-xl">
+                <span className="text-[9px] uppercase font-mono text-slate-500 dark:text-slate-400 block font-semibold">
+                  Active Sessions Today
+                </span>
+                <span className="text-sm font-bold font-mono text-sky-600 dark:text-sky-400">
+                  {sevenDayStats.todayActiveSessions}
+                </span>
+              </div>
+              <div className="ios-glass-subcard p-2.5 rounded-xl">
+                <span className="text-[9px] uppercase font-mono text-slate-500 dark:text-slate-400 block font-semibold">
+                  7-Day Session Peak
+                </span>
+                <span className="text-sm font-bold font-mono text-indigo-600 dark:text-indigo-400">
+                  {sevenDayStats.peakActiveSessions}
+                </span>
+              </div>
+              <div className="ios-glass-subcard p-2.5 rounded-xl">
+                <span className="text-[9px] uppercase font-mono text-slate-500 dark:text-slate-400 block font-semibold">
+                  7-Day Blocked Total
+                </span>
+                <span className="text-sm font-bold font-mono text-rose-600 dark:text-rose-400">
+                  {sevenDayStats.totalBlocked7d}
+                </span>
+              </div>
+              <div className="ios-glass-subcard p-2.5 rounded-xl">
+                <span className="text-[9px] uppercase font-mono text-slate-500 dark:text-slate-400 block font-semibold">
+                  Peak Interception Day
+                </span>
+                <span className="text-xs font-bold font-mono text-amber-600 dark:text-amber-400 truncate block">
+                  {sevenDayStats.peakBlockDayLabel}
+                </span>
+              </div>
+            </div>
+
+            {!sevenDayStats.hasAnyData && (
+              <div className={`mb-2 px-3 py-1.5 rounded-lg border text-[11px] font-mono ${
+                isLight ? 'bg-slate-50 border-slate-200 text-slate-600' : 'bg-slate-950/60 border-slate-800 text-slate-400'
+              }`}>
+                No persisted session or request activity recorded in the 7-day UTC window yet (values reflect exact 0 baseline).
+              </div>
+            )}
+
+            <div className="h-68 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart
+                  data={sevenDayActivityData}
+                  margin={{ top: 12, right: 16, left: -16, bottom: 0 }}
+                >
+                  <CartesianGrid stroke={chartGridStroke} strokeDasharray="3 3" vertical={false} />
+                  <XAxis
+                    dataKey="dayLabel"
+                    stroke={chartTextFill}
+                    fontSize={10}
+                    tickLine={false}
+                    axisLine={{ stroke: chartAxisStroke }}
+                  />
+                  <YAxis
+                    stroke={chartTextFill}
+                    fontSize={10}
+                    tickLine={false}
+                    axisLine={{ stroke: chartAxisStroke }}
+                    allowDecimals={false}
+                  />
+                  <Tooltip content={<CustomChartTooltip isLight={isLight} />} />
+                  <Legend
+                    verticalAlign="top"
+                    align="right"
+                    height={28}
+                    iconType="circle"
+                    wrapperStyle={{ fontSize: '11px', fontFamily: 'monospace' }}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="activeSessions"
+                    name="Daily Active Sessions"
+                    stroke="#38bdf8"
+                    strokeWidth={2.5}
+                    dot={{ r: 3.5, fill: '#38bdf8', strokeWidth: 1, stroke: isLight ? '#ffffff' : '#090d16' }}
+                    activeDot={{ r: 6, fill: '#38bdf8' }}
+                  />
+                  <Line
+                    type="monotone"
+                    dataKey="blockedRequests"
+                    name="Blocked Requests"
+                    stroke="#f43f5e"
+                    strokeWidth={2.5}
+                    dot={{ r: 3.5, fill: '#f43f5e', strokeWidth: 1, stroke: isLight ? '#ffffff' : '#090d16' }}
+                    activeDot={{ r: 6, fill: '#f43f5e' }}
+                  />
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+
+            <div className={`mt-2.5 text-[10px] flex items-center justify-between border-t pt-2 tabular-nums ${
+              isLight ? 'border-slate-200 text-slate-500' : 'border-[#162236] text-[#64748b]'
+            }`}>
+              <span>Today ({sevenDayActivityData[sevenDayActivityData.length - 1]?.date || 'UTC'}): {sevenDayStats.todayBlocked} blocked</span>
+              <span className="text-sky-600 dark:text-sky-400 font-semibold">
+                Persisted D1 / SQLite 7-Day Telemetry
+              </span>
+            </div>
+          </div>
+        )}
+
         {/* THREAT COORDINATE HEATMAP (REAL-TIME AUDIT LOG INTENSITY MAPPING) */}
         {(activeView === 'both' || activeView === 'heatmap') && (
           <div className="lg:col-span-12">

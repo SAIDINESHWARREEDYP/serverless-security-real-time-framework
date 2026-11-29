@@ -19,11 +19,29 @@ export interface User {
   status?: UserApprovalStatus;
   department?: string;
   email?: string;
+  auth_email?: string | null;
+  authEmailMasked?: string | null;
+  auth_email_verified?: boolean;
+  auth_email_approved?: boolean;
+  auth_email_approved_at?: string | null;
+  auth_email_approved_by?: string | null;
+  auth_email_approval_expires_at?: string | null;
+  authEmailApprovalExpiresAt?: string | null;
+  authEmailMonthlyExpired?: boolean;
+  authEmailDaysRemaining?: number | null;
+  authEmailExpiryWarning?: boolean;
+  deliveryState?: string;
+  auth_email_renewal_requested_at?: string | null;
+  emailMfaAvailable?: boolean;
   phone?: string;
   mfa_enabled?: boolean;
   mfa_enrolled?: boolean;
+  totp_enrolled?: boolean;
   mfa_secret?: string;
   mfa_backup_codes?: string[];
+  mfa_backup_codes_remaining?: number;
+  recoveryCodesExpiresAt?: string | null;
+  recoveryCodesExpired?: boolean;
   createdAt?: string;
   approvedAt?: string;
   approvedBy?: string;
@@ -37,9 +55,20 @@ export interface MfaPendingChallenge {
   user: User;
   phoneMasked: string;
   emailMasked?: string;
-  methods: Array<'authenticator' | 'backup_code'>;
-  preferredMethod?: 'authenticator' | 'backup_code';
+  authEmailMasked?: string | null;
+  emailMfaAvailable?: boolean;
+  emailMfaUnavailableReason?: string | null;
+  authEmailApprovalExpiresAt?: string | null;
+  authEmailMonthlyExpired?: boolean;
+  totpAvailable?: boolean;
+  totpEnrolled?: boolean;
+  adminSecretConfigured?: boolean;
+  providerStatus?: any;
+  methods: Array<'email_otp' | 'authenticator' | 'backup_code' | 'admin_secret'>;
+  preferredMethod?: 'email_otp' | 'authenticator' | 'backup_code' | 'admin_secret';
   recoveryCodesRemaining?: number;
+  recoveryCodesExpiresAt?: string | null;
+  emailCooldownSeconds?: number;
   enrollmentRequired?: boolean;
   demoTotpCode?: string;
   totpSecret?: string;
@@ -56,7 +85,8 @@ export interface AuthSession {
   token: string;
   loginTime: string;
   expiresInSeconds: number;
-  mfaMethod?: 'authenticator' | 'backup_code' | 'hardware_token';
+  mfaMethod?: 'email_otp' | 'authenticator' | 'backup_code' | 'admin_secret' | 'hardware_token';
+  adminSessionId?: string | null;
 }
 
 export interface SecurityPolicyConfig {
@@ -97,11 +127,22 @@ export interface RealtimeTelemetrySnapshot {
 
 export type AuditEvent = SecurityAuditLog;
 
+export interface DailyActivityPoint {
+  date: string; // YYYY-MM-DD (UTC)
+  dayLabel: string; // e.g., "Nov 24"
+  activeSessions: number;
+  sessionsStarted: number;
+  blockedRequests: number;
+  allowedRequests: number;
+  totalRequests: number;
+}
+
 export interface SystemOverview {
   users: User[];
   rules: FunctionRule[];
   logs: SecurityAuditLog[];
   auditEvents?: SecurityAuditLog[];
+  dailyActivitySeries?: DailyActivityPoint[];
   stats: {
     totalUsers: number;
     totalRules: number;
@@ -112,6 +153,61 @@ export interface SystemOverview {
     avgVerificationLatencyMs?: number;
   };
   policyConfig?: SecurityPolicyConfig;
+}
+
+export interface AiServiceStatus {
+  configured: boolean;
+  provider: string;
+  model: string;
+  capabilities: string[];
+  message: string;
+}
+
+export interface AiDeepInspectResult {
+  model: string;
+  threatDetected: boolean;
+  threatCategory: 'PROMPT_INJECTION' | 'CLOUD_METADATA_SSRF' | 'CREDENTIAL_EXFILTRATION' | 'MODEL_INVERSION' | 'LATERAL_MOVEMENT' | 'BENIGN';
+  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
+  confidencePct: number;
+  riskScore: number;
+  mitreAttackTechnique: string;
+  bypassVectors: string[];
+  indicators: string[];
+  executiveSummary: string;
+  recommendedMitigation: string;
+  cloudflareWafExpression: string;
+  analyzedAt: string;
+}
+
+export interface AiPolicyRecommendation {
+  model: string;
+  postureRating: 'HARDENED' | 'MODERATE' | 'AT_RISK' | 'CRITICAL';
+  recommendedMaxRiskThreshold: number;
+  recommendedSequencePenalty: number;
+  recommendedStrictSequence: boolean;
+  keyFindings: string[];
+  suggestedMarkovRules: Array<{
+    current_function: string;
+    allowed_next_function: string;
+    rationale: string;
+  }>;
+  complianceControls: string[];
+  analyzedAt: string;
+}
+
+export interface AiExecutiveBriefResult {
+  model: string;
+  headline: string;
+  defconAssessment: string;
+  executiveNarrative: string;
+  topAttackedFunctions: Array<{
+    endpoint: string;
+    threatCount: number;
+    assessment: string;
+  }>;
+  priorityActions: string[];
+  auditChainIntegrityNote: string;
+  generatedAt: string;
 }
 
 export interface TerminalLogEntry {

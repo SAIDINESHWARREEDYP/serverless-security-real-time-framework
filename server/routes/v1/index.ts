@@ -10,6 +10,7 @@ import analyticsRoutes from './analytics.routes.ts';
 import healthRoutes from './health.routes.ts';
 import incidentRoutes from './incident.routes.ts';
 import realtimeRoutes from './realtime.routes.ts';
+import aiRoutes from './ai.routes.ts';
 
 const v1Router = Router();
 
@@ -24,5 +25,6 @@ v1Router.use('/analytics', analyticsRoutes);
 v1Router.use('/system', healthRoutes);
 v1Router.use('/incidents', incidentRoutes);
 v1Router.use('/realtime', realtimeRoutes);
+v1Router.use('/ai', aiRoutes);
 
 export default v1Router;

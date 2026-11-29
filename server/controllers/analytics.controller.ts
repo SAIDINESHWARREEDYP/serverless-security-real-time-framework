@@ -10,6 +10,7 @@ export const analyticsController = {
     const rules = policyRepository.getRules();
     const policy = policyRepository.getPolicy();
     const auditEvents = auditRepository.getEvents(200);
+    const dailyActivitySeries = auditRepository.getDailyActivitySeries(7);
 
     const blockedCount = auditEvents.filter(e => e.status === 'BLOCKED').length;
     const allowedCount = auditEvents.filter(e => e.status === 'ALLOWED').length;
@@ -24,6 +25,7 @@ export const analyticsController = {
       rules,
       logs: auditEvents,
       auditEvents,
+      dailyActivitySeries,
       policyConfig: policy,
       stats: {
         totalUsers: users.length,

@@ -32,6 +32,7 @@ import {
 import { User, UserApprovalStatus } from '../types.ts';
 import { getTotpRemainingSeconds } from '../utils/mfa.ts';
 import { getAuthRequestHeaders } from '../utils/authTokenStore.ts';
+import { normalizeAndValidateAuthEmailClient } from '../utils/gmailMfaDelivery.ts';
 import { useTheme } from '../context/ThemeContext.tsx';
 
 export interface PasswordChangeRequestItem {
@@ -70,8 +71,9 @@ interface UserDatabaseModalProps {
     base_risk_score: number;
     department?: string;
     status: UserApprovalStatus;
+    authEmail?: string;
     requestJustification?: string;
-  }) => Promise<void>;
+  }) => Promise<any>;
   onApproveUser: (username: string) => Promise<void>;
   onRejectUser: (username: string, reason?: string) => Promise<void>;
   onDeleteUser: (username: string) => Promise<void>;
@@ -79,6 +81,7 @@ interface UserDatabaseModalProps {
   onRevokeSession?: (username: string) => Promise<void>;
   onSelectUserForLogin?: (user: User) => void;
   onRefreshUsers?: () => Promise<void>;
+  initialTab?: 'identities' | 'pending_users' | 'password_requests' | 'recovery_codes';
 }
 
 export const UserDatabaseModal: React.FC<UserDatabaseModalProps> = ({
@@ -92,7 +95,8 @@ export const UserDatabaseModal: React.FC<UserDatabaseModalProps> = ({
   onBatchSeed,
   onRevokeSession,
   onSelectUserForLogin,
-  onRefreshUsers
+  onRefreshUsers,
+  initialTab = 'identities'
 }) => {
   const { isLight } = useTheme();
   const [showAddForm, setShowAddForm] = useState(false);
@@ -110,7 +114,7 @@ export const UserDatabaseModal: React.FC<UserDatabaseModalProps> = ({
   const [isDevMode, setIsDevMode] = useState(true);
 
   // Recovery Codes & MFA Reset state
-  const [recoveryCodesModal, setRecoveryCodesModal] = useState<{ username: string; codes: string[] } | null>(null);
+  const [recoveryCodesModal, setRecoveryCodesModal] = useState<{ username: string; codes: string[]; expiresAt?: string | null } | null>(null);
   const [isGeneratingRecovery, setIsGeneratingRecovery] = useState<string | null>(null);
   const [resettingMfaUser, setResettingMfaUser] = useState<string | null>(null);
   const [copiedCodes, setCopiedCodes] = useState(false);
@@ -132,6 +136,7 @@ export const UserDatabaseModal: React.FC<UserDatabaseModalProps> = ({
   // New user form state
   const [newUsername, setNewUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
+  const [newAuthEmail, setNewAuthEmail] = useState('');
   const [newRole, setNewRole] = useState<'Admin' | 'Developer' | 'Guest'>('Developer');
   const [newDept, setNewDept] = useState('Engineering & Cloud Ops');
   const [newRisk, setNewRisk] = useState<number>(20);
@@ -140,14 +145,35 @@ export const UserDatabaseModal: React.FC<UserDatabaseModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  // Credential & Identity Change Requests Management state
-  const [modalTab, setModalTab] = useState<'identities' | 'pending_users' | 'password_requests'>('identities');
+  // Credential & Identity Change Requests + Recovery Codes Management state
+  const [modalTab, setModalTab] = useState<'identities' | 'pending_users' | 'password_requests' | 'recovery_codes'>(initialTab);
   const [passwordRequests, setPasswordRequests] = useState<PasswordChangeRequestItem[]>([]);
   const [usernameRequests, setUsernameRequests] = useState<UsernameChangeRequestItem[]>([]);
   const [changeRequestFilter, setChangeRequestFilter] = useState<'ALL' | 'PASSWORD' | 'USERNAME'>('ALL');
   const [isLoadingRequests, setIsLoadingRequests] = useState(false);
   const [processingRequestId, setProcessingRequestId] = useState<string | null>(null);
   const [requestNotice, setRequestNotice] = useState<string | null>(null);
+  const [recoveryOverview, setRecoveryOverview] = useState<any[]>([]);
+  const [isLoadingRecoveryOverview, setIsLoadingRecoveryOverview] = useState(false);
+
+  const fetchRecoveryCodesOverview = React.useCallback(async () => {
+    setIsLoadingRecoveryOverview(true);
+    try {
+      const res = await fetch('/api/system/recovery-codes/overview', {
+        headers: getAuthRequestHeaders()
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success && Array.isArray(data.principals)) {
+          setRecoveryOverview(data.principals);
+        }
+      }
+    } catch {
+      // Fallback safely to users prop when offline/isolated
+    } finally {
+      setIsLoadingRecoveryOverview(false);
+    }
+  }, []);
 
   const fetchAllChangeRequests = React.useCallback(async () => {
     setIsLoadingRequests(true);
@@ -178,9 +204,24 @@ export const UserDatabaseModal: React.FC<UserDatabaseModalProps> = ({
 
   useEffect(() => {
     if (isOpen) {
+      setModalTab(initialTab);
       fetchAllChangeRequests();
+      fetchRecoveryCodesOverview();
     }
-  }, [isOpen, fetchAllChangeRequests]);
+  }, [isOpen, initialTab, fetchAllChangeRequests, fetchRecoveryCodesOverview]);
+
+  useEffect(() => {
+    if (!isOpen || typeof window === 'undefined') return;
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.type === 'RECOVERY_CODES_UPDATED' || detail?.type === 'EMAIL_GOVERNANCE_UPDATED') {
+        fetchRecoveryCodesOverview();
+        onRefreshUsers?.();
+      }
+    };
+    window.addEventListener('secops-realtime-update', handler);
+    return () => window.removeEventListener('secops-realtime-update', handler);
+  }, [isOpen, fetchRecoveryCodesOverview, onRefreshUsers]);
 
   const handleApprovePasswordRequest = async (id: string) => {
     setProcessingRequestId(id);
@@ -328,7 +369,7 @@ export const UserDatabaseModal: React.FC<UserDatabaseModalProps> = ({
 
   if (!isOpen) return null;
 
-  // Handle generating single-use recovery codes
+  // Handle generating 7 single-use recovery codes (24h expiry)
   const handleGenerateRecoveryCodes = async (targetUsername: string) => {
     setIsGeneratingRecovery(targetUsername);
     setActionError(null);
@@ -339,10 +380,16 @@ export const UserDatabaseModal: React.FC<UserDatabaseModalProps> = ({
       });
       const data = await res.json();
       if (data.success && Array.isArray(data.plaintextCodes)) {
+        const expAt = data.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
         setRecoveryCodesModal({
           username: targetUsername,
-          codes: data.plaintextCodes
+          codes: data.plaintextCodes,
+          expiresAt: expAt
         });
+        setRequestNotice(
+          `Generated ${data.plaintextCodes.length} single-use recovery codes (24h expiry) for [${targetUsername}].`
+        );
+        await fetchRecoveryCodesOverview();
         await onRefreshUsers?.();
       } else {
         setActionError(data.error || 'Failed to generate recovery codes');
@@ -417,20 +464,41 @@ export const UserDatabaseModal: React.FC<UserDatabaseModalProps> = ({
       setActionError('Password is required and must be at least 8 characters.');
       return;
     }
+
+    const emailCheck = normalizeAndValidateAuthEmailClient(newAuthEmail);
+    if (!emailCheck.valid) {
+      setActionError(emailCheck.error || 'Please provide a valid Authentication Email.');
+      return;
+    }
+
     setIsSubmitting(true);
     setActionError(null);
     try {
-      await onAddUser({
+      const createdRes = await onAddUser({
         username: newUsername.trim(),
         password: newPassword.trim(),
         role: newRole,
         base_risk_score: newRisk,
         department: newDept,
         status: newStatus,
+        authEmail: emailCheck.normalized,
         requestJustification: newJustification || 'Manual creation via User Database Manager'
       });
+
+      if (createdRes?.emailAssociation?.requested) {
+        const deliveryDetail = createdRes.emailAssociation.verificationEmailSent
+          ? `Verification email accepted by ${createdRes.emailAssociation.provider}.`
+          : `Pending verification request logged (${createdRes.emailAssociation.deliveryError || 'awaiting outbound email delivery'}).`;
+        setRequestNotice(
+          `Identity [${newUsername.trim()}] saved with pending Authentication Email [${emailCheck.normalized}]. ${deliveryDetail} Ownership verification and Administrator email approval are required before Email MFA activates.`
+        );
+      } else {
+        setRequestNotice(`Identity [${newUsername.trim()}] saved into database.`);
+      }
+
       setNewUsername('');
       setNewPassword('');
+      setNewAuthEmail('');
       setNewJustification('');
       setShowAddForm(false);
     } catch (err: any) {
@@ -633,6 +701,25 @@ export const UserDatabaseModal: React.FC<UserDatabaseModalProps> = ({
                 </span>
               )}
             </button>
+
+            <button
+              type="button"
+              data-testid="tab-recovery-codes"
+              onClick={() => {
+                setModalTab('recovery_codes');
+                fetchRecoveryCodesOverview();
+              }}
+              className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-2 transition-all cursor-pointer ${
+                modalTab === 'recovery_codes'
+                  ? 'bg-emerald-600 text-white shadow-md shadow-emerald-900/20'
+                  : isLight
+                  ? 'bg-white text-slate-600 border border-slate-200 hover:text-slate-900'
+                  : 'bg-slate-800/80 text-slate-400 hover:text-white'
+              }`}
+            >
+              <LifeBuoy className="w-3.5 h-3.5" />
+              <span>Recovery Codes (7 · 24h)</span>
+            </button>
           </div>
 
           <div className="flex items-center gap-2">
@@ -642,8 +729,9 @@ export const UserDatabaseModal: React.FC<UserDatabaseModalProps> = ({
                 onClick={() => {
                   onRefreshUsers();
                   if (modalTab === 'password_requests') fetchAllChangeRequests();
+                  if (modalTab === 'recovery_codes') fetchRecoveryCodesOverview();
                 }}
-                disabled={isLoadingRequests}
+                disabled={isLoadingRequests || isLoadingRecoveryOverview}
                 className={`px-2.5 py-1 text-[11px] rounded-lg flex items-center gap-1.5 transition-colors cursor-pointer ${
                   isLight
                     ? 'bg-white hover:bg-slate-100 text-slate-700 border border-slate-200'
@@ -651,7 +739,7 @@ export const UserDatabaseModal: React.FC<UserDatabaseModalProps> = ({
                 }`}
                 title="Refresh users and requests from database"
               >
-                <RefreshCw className={`w-3 h-3 ${isLoadingRequests ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`w-3 h-3 ${(isLoadingRequests || isLoadingRecoveryOverview) ? 'animate-spin' : ''}`} />
                 <span>Refresh</span>
               </button>
             )}
@@ -1016,19 +1104,36 @@ export const UserDatabaseModal: React.FC<UserDatabaseModalProps> = ({
                 </select>
               </div>
 
-              <div className="sm:col-span-2 md:col-span-3">
-                <label className={`block mb-1 font-medium ${isLight ? 'text-slate-700' : 'text-slate-400'}`}>
-                  Access Justification / Note (Optional)
-                </label>
-                <input
-                  type="text"
-                  value={newJustification}
-                  onChange={(e) => setNewJustification(e.target.value)}
-                  placeholder="e.g. SRE contractor for edge pipeline deployments"
-                  className={`w-full px-2.5 py-1.5 border rounded-lg focus:outline-none focus:border-blue-500 ${
-                    isLight ? 'bg-white border-slate-300 text-slate-900 placeholder-slate-400' : 'bg-slate-900 border-slate-700 text-white placeholder-slate-500'
-                  }`}
-                />
+              <div className="sm:col-span-2 md:col-span-3 grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label className={`block mb-1 font-medium ${isLight ? 'text-slate-700' : 'text-slate-400'}`}>
+                    Authentication Email (Optional)
+                  </label>
+                  <input
+                    type="email"
+                    value={newAuthEmail}
+                    onChange={(e) => setNewAuthEmail(e.target.value)}
+                    placeholder="user@domain.com — normalized lowercase; creates pending verification"
+                    className={`w-full px-2.5 py-1.5 border rounded-lg focus:outline-none focus:border-blue-500 font-mono ${
+                      isLight ? 'bg-white border-slate-300 text-slate-900 placeholder-slate-400' : 'bg-slate-900 border-slate-700 text-white placeholder-slate-500'
+                    }`}
+                  />
+                </div>
+
+                <div>
+                  <label className={`block mb-1 font-medium ${isLight ? 'text-slate-700' : 'text-slate-400'}`}>
+                    Access Justification / Note (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={newJustification}
+                    onChange={(e) => setNewJustification(e.target.value)}
+                    placeholder="e.g. SRE contractor for edge pipeline deployments"
+                    className={`w-full px-2.5 py-1.5 border rounded-lg focus:outline-none focus:border-blue-500 ${
+                      isLight ? 'bg-white border-slate-300 text-slate-900 placeholder-slate-400' : 'bg-slate-900 border-slate-700 text-white placeholder-slate-500'
+                    }`}
+                  />
+                </div>
               </div>
             </div>
 
@@ -1949,6 +2054,130 @@ export const UserDatabaseModal: React.FC<UserDatabaseModalProps> = ({
       </div>
     )}
 
+    {/* Admin Recovery Codes Management Tab (7 Single-Use Codes · 24h Expiry · Active View) */}
+    {modalTab === 'recovery_codes' && (
+      <div data-testid="admin-recovery-codes-view" className="flex-1 overflow-y-auto p-5 space-y-4">
+        <div
+          className={`p-4 rounded-xl border text-xs space-y-2 ${
+            isLight
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className={`flex items-center gap-2 font-bold ${isLight ? 'text-emerald-800' : 'text-emerald-300'}`}>
+              <LifeBuoy className="w-4 h-4" />
+              <span>Admin Active Recovery Codes View (7 Single-Use Codes · 24-Hour Expiry)</span>
+            </div>
+            <button
+              type="button"
+              onClick={fetchRecoveryCodesOverview}
+              disabled={isLoadingRecoveryOverview}
+              className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono flex items-center gap-1 cursor-pointer ${
+                isLight ? 'bg-white border-emerald-300 text-emerald-800' : 'bg-slate-900 border-emerald-500/40 text-emerald-300'
+              }`}
+            >
+              <RefreshCw className={`w-3 h-3 ${isLoadingRecoveryOverview ? 'animate-spin' : ''}`} />
+              <span>Sync Active Codes</span>
+            </button>
+          </div>
+          <p className={`text-[11px] leading-relaxed ${isLight ? 'text-emerald-900/90' : 'text-slate-300'}`}>
+            Click <strong>Generate</strong> on any principal to issue <strong>7 fresh CSPRNG single-use recovery codes</strong> with a strict <strong>24-hour expiration</strong>. Only SHA-256 digests are persisted in SQLite/D1; plaintext codes are revealed once in an offline dialog and never stored or emailed.
+          </p>
+        </div>
+
+        <div className={`rounded-xl border overflow-x-auto ${isLight ? 'border-slate-200' : 'border-slate-800'}`}>
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr
+                className={`border-b text-[10px] font-mono uppercase ${
+                  isLight ? 'bg-slate-50 border-slate-200 text-slate-600' : 'bg-slate-950 border-slate-800 text-slate-400'
+                }`}
+              >
+                <th className="py-2.5 px-3">Principal &amp; Role</th>
+                <th className="py-2.5 px-3">Remaining Unused</th>
+                <th className="py-2.5 px-3">Hash Security</th>
+                <th className="py-2.5 px-3">24h Expiry Status</th>
+                <th className="py-2.5 px-3 text-right">Generate 7 Codes</th>
+              </tr>
+            </thead>
+            <tbody className={`divide-y ${isLight ? 'divide-slate-200' : 'divide-slate-800'}`}>
+              {(recoveryOverview.length > 0
+                ? recoveryOverview
+                : users.map((u) => {
+                    const exp = u.recoveryCodesExpiresAt || null;
+                    const expMs = exp ? Date.parse(exp) : NaN;
+                    const expired = Boolean(exp && Number.isFinite(expMs) && expMs <= Date.now());
+                    return {
+                      id: u.id,
+                      username: u.username,
+                      role: u.role,
+                      remainingCodes: u.mfa_backup_codes_remaining ?? 0,
+                      expiresAt: exp,
+                      ttlStatus: !exp ? 'INITIAL' : expired ? 'EXPIRED' : 'ACTIVE',
+                      hashProtection: 'SHA-256_SINGLE_USE'
+                    };
+                  })
+              ).map((entry: any) => (
+                <tr key={entry.id || entry.username} className={isLight ? 'hover:bg-slate-50' : 'hover:bg-slate-900/60'}>
+                  <td className="py-3 px-3 font-mono">
+                    <div className={`font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>{entry.username}</div>
+                    <div className="text-[10px] text-slate-500">{entry.role}</div>
+                  </td>
+                  <td className="py-3 px-3 font-mono tabular-nums">
+                    <span
+                      className={`px-2 py-0.5 rounded border text-[11px] font-bold ${
+                        Number(entry.remainingCodes) > 0
+                          ? isLight ? 'bg-blue-50 border-blue-200 text-blue-700' : 'bg-blue-500/15 border-blue-500/35 text-blue-300'
+                          : isLight ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+                      }`}
+                    >
+                      {entry.remainingCodes} unused
+                    </span>
+                  </td>
+                  <td className="py-3 px-3 font-mono text-[11px]">
+                    <span className={isLight ? 'text-slate-700' : 'text-slate-300'}>
+                      SHA-256 · Plaintext Hidden
+                    </span>
+                  </td>
+                  <td className="py-3 px-3 font-mono text-[11px]">
+                    <div className="flex flex-col gap-0.5">
+                      <span
+                        className={`font-bold ${
+                          entry.ttlStatus === 'ACTIVE'
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : entry.ttlStatus === 'EXPIRED'
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : isLight ? 'text-amber-700' : 'text-amber-300'
+                        }`}
+                      >
+                        {entry.ttlStatus}
+                      </span>
+                      <span className="text-[10px] text-slate-500">
+                        {entry.expiresAt ? new Date(entry.expiresAt).toLocaleString() : '24h TTL starts on Generate'}
+                      </span>
+                    </div>
+                  </td>
+                  <td className="py-3 px-3 text-right">
+                    <button
+                      type="button"
+                      data-testid={`generate-recovery-${entry.username}`}
+                      disabled={isGeneratingRecovery === entry.username}
+                      onClick={() => handleGenerateRecoveryCodes(entry.username)}
+                      className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <LifeBuoy className="w-3.5 h-3.5" />
+                      <span>{isGeneratingRecovery === entry.username ? 'Generating...' : 'Generate'}</span>
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    )}
+
         {/* Modal Footer */}
         <div
           className={`p-3.5 border-t flex items-center justify-between text-xs ${
@@ -2160,13 +2389,15 @@ export const UserDatabaseModal: React.FC<UserDatabaseModalProps> = ({
                 </div>
                 <div>
                   <h3 className={`text-base font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                    Single-Use Recovery Bypass Codes
+                    Protected Single-Use Recovery Codes Issued
                   </h3>
                   <p className={`text-xs ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
-                    Generated 8 emergency bypass codes for{' '}
+                    Issued {recoveryCodesModal.codes.length} single-use emergency bypass codes (24h expiry) for{' '}
                     <span className={`font-mono font-semibold ${isLight ? 'text-slate-900' : 'text-white'}`}>
                       [{recoveryCodesModal.username}]
-                    </span>.
+                    </span>
+                    {recoveryCodesModal.expiresAt ? ` · Expires ${new Date(recoveryCodesModal.expiresAt).toLocaleString()}` : ''}.
+                    {' '}Plaintext codes are hashed server-side.
                   </p>
                 </div>
               </div>
@@ -2190,82 +2421,87 @@ export const UserDatabaseModal: React.FC<UserDatabaseModalProps> = ({
               }`}
             >
               <strong className={`block font-bold mb-0.5 ${isLight ? 'text-amber-800' : 'text-amber-300'}`}>
-                Important Security Notice:
+                One-Time Offline Issuance (Never Emailed):
               </strong>
-              Each code can only be used once to bypass MFA if the physical TOTP authenticator device is lost. Once consumed, the code is permanently invalidated. Store these codes in an encrypted password vault.
+              Recovery codes are hashed with SHA-256 on the server and are never sent via Gmail or retrievable again after closing this window. Copy or download them securely now for offline handoff.
             </div>
 
-            {/* 8 Codes Grid */}
-            <div
-              className={`grid grid-cols-2 gap-2 p-3 rounded-xl border font-mono text-sm tabular-nums ${
-                isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-950 border-slate-800'
-              }`}
-            >
-              {recoveryCodesModal.codes.map((code, idx) => (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {recoveryCodesModal.codes.map((code) => (
                 <div
-                  key={idx}
-                  className={`p-2 rounded border flex items-center justify-between font-bold tracking-wider ${
+                  key={code}
+                  className={`px-2.5 py-2 rounded-lg border font-mono text-center text-xs font-bold tracking-wider select-all ${
                     isLight
-                      ? 'bg-white border-slate-200 text-slate-900'
-                      : 'bg-slate-900 border-slate-800 text-white'
+                      ? 'bg-slate-50 border-amber-200 text-slate-900'
+                      : 'bg-slate-950 border-amber-500/35 text-amber-300'
                   }`}
                 >
-                  <span className="text-slate-500 text-xs font-normal tabular-nums">#{idx + 1}</span>
-                  <span className={`tabular-nums ${isLight ? 'text-amber-700' : 'text-amber-300'}`}>{code}</span>
+                  {code}
                 </div>
               ))}
             </div>
 
-            <div className="flex items-center justify-between gap-2.5 pt-2">
-              <button
-                type="button"
-                onClick={() => {
-                  const content = `Serverless Zero-Trust Recovery Codes\nUser: ${recoveryCodesModal.username}\nGenerated: ${new Date().toISOString()}\n\n${recoveryCodesModal.codes.map((c, i) => `${i + 1}. ${c}`).join('\n')}\n\nNote: Each code is single-use.`;
-                  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-                  const url = URL.createObjectURL(blob);
-                  const a = document.createElement('a');
-                  a.href = url;
-                  a.download = `recovery_codes_${recoveryCodesModal.username}_${new Date().toISOString().slice(0, 10)}.txt`;
-                  a.click();
-                  URL.revokeObjectURL(url);
-                }}
-                className={`px-3.5 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 border cursor-pointer transition-colors ${
-                  isLight
-                    ? 'bg-slate-100 hover:bg-slate-200 text-slate-800 border-slate-300'
-                    : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
-                }`}
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Download .txt</span>
-              </button>
-
+            <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2">
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => {
-                    const str = recoveryCodesModal.codes.join('\n');
-                    navigator.clipboard.writeText(str);
-                    setCopiedCodes(true);
-                    setTimeout(() => setCopiedCodes(false), 2000);
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard?.writeText(recoveryCodesModal.codes.join('\n'));
+                      setCopiedCodes(true);
+                      setTimeout(() => setCopiedCodes(false), 2000);
+                    } catch {
+                      // ignore clipboard unavailability
+                    }
                   }}
-                  className={`px-3.5 py-2 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  className={`px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
                     isLight
-                      ? 'bg-blue-50 hover:bg-blue-100 text-blue-700 border-blue-200'
-                      : 'bg-blue-600/30 hover:bg-blue-600/40 text-blue-300 border-blue-500/40'
+                      ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-800'
+                      : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
                   }`}
                 >
                   {copiedCodes ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedCodes ? 'Copied All' : 'Copy All Codes'}</span>
+                  <span>{copiedCodes ? 'Copied' : 'Copy Codes'}</span>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => setRecoveryCodesModal(null)}
-                  className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold cursor-pointer"
+                  onClick={() => {
+                    const txt = [
+                      'Zero-Trust Serverless Security Framework — Admin-Issued Recovery Codes',
+                      `Principal: ${recoveryCodesModal.username}`,
+                      `Generated: ${new Date().toISOString()}`,
+                      '',
+                      ...recoveryCodesModal.codes.map((c, i) => `${i + 1}. ${c}`)
+                    ].join('\n');
+                    const blob = new Blob([txt], { type: 'text/plain;charset=utf-8' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `recovery-codes-${recoveryCodesModal.username}.txt`;
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    URL.revokeObjectURL(url);
+                  }}
+                  className={`px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+                    isLight
+                      ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-800'
+                      : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
+                  }`}
                 >
-                  Done
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download .txt</span>
                 </button>
               </div>
+
+              <button
+                type="button"
+                onClick={() => setRecoveryCodesModal(null)}
+                className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold cursor-pointer"
+              >
+                Done
+              </button>
             </div>
           </div>
         </div>

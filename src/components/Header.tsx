@@ -9,13 +9,12 @@ import {
   LogOut,
   Fingerprint,
   Clock,
-  Sun,
-  Moon,
   Menu
 } from 'lucide-react';
 import { AuthSession } from '../types.ts';
 import { useTheme } from '../context/ThemeContext.tsx';
 import { getSectionMetaForTab } from '../utils/sectionThemes.ts';
+import { ThemeToggle } from './ThemeToggle.tsx';
 
 export type FeatureTabId =
   | 'admin'
@@ -83,8 +82,12 @@ export const Header: React.FC<HeaderProps> = ({
   onToggleEmergencyLockdown,
   isEmergencyLockdownActive = false
 }) => {
-  const { theme, toggleTheme, isLight } = useTheme();
+  const { isLight } = useTheme();
   const currentRole = currentSession?.user.role || 'Guest';
+  const isAdminRole =
+    currentRole === 'Admin' ||
+    currentRole === 'Super Administrator' ||
+    currentRole === 'Security Administrator';
 
   // Section metadata for active tab (disciplined section-wise color identity)
   const sectionMeta = getSectionMetaForTab(activeTab);
@@ -163,31 +166,8 @@ export const Header: React.FC<HeaderProps> = ({
                 Serverless Security Verification Framework
               </h1>
 
-              {/* Theme Toggle Button (Light / Dark) directly right of title */}
-              <button
-                id="btn-toggle-theme"
-                type="button"
-                onClick={toggleTheme}
-                className={`glossy-btn flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-mono font-semibold transition-all border shadow-xs ${
-                  theme === 'dark'
-                    ? 'bg-slate-900 hover:bg-slate-800 text-slate-200 hover:text-white border-slate-800 hover:border-slate-700'
-                    : 'bg-white hover:bg-slate-100 text-slate-800 hover:text-slate-950 border-slate-300 hover:border-slate-400'
-                }`}
-                title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
-                aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}
-              >
-                {theme === 'dark' ? (
-                  <>
-                    <Sun className="w-3.5 h-3.5 text-amber-400" />
-                    <span className="font-sans font-medium text-[11px]">Light</span>
-                  </>
-                ) : (
-                  <>
-                    <Moon className="w-3.5 h-3.5 text-indigo-600" />
-                    <span className="font-sans font-medium text-[11px]">Dark</span>
-                  </>
-                )}
-              </button>
+              {/* User-facing Theme Toggle (persists to localStorage via ThemeContext) */}
+              <ThemeToggle />
 
               <span className={`text-[10px] uppercase font-mono px-2.5 py-0.5 rounded-md border font-semibold tracking-wider ${
                 isLight
@@ -261,7 +241,7 @@ export const Header: React.FC<HeaderProps> = ({
           </button>
 
           {/* Cloud Blueprint Specs - Restricted to Authenticated Admin Only */}
-          {currentSession && currentRole === 'Admin' && (
+          {currentSession && isAdminRole && (
             <button
               id="btn-open-cloud-guide"
               onClick={onOpenCloudGuide}
@@ -278,7 +258,7 @@ export const Header: React.FC<HeaderProps> = ({
           )}
 
           {/* Schema & Rules - Restricted to Authenticated Admin Only */}
-          {currentSession && currentRole === 'Admin' && (
+          {currentSession && isAdminRole && (
             <button
               id="btn-inspect-db"
               onClick={onOpenDbModal}
@@ -295,7 +275,7 @@ export const Header: React.FC<HeaderProps> = ({
           )}
 
           {/* Pending Approval Badge Notification */}
-          {currentRole === 'Admin' && pendingApprovalCount > 0 && (
+          {isAdminRole && pendingApprovalCount > 0 && (
             <button
               id="btn-header-pending-approvals"
               onClick={onOpenUserDatabase ? onOpenUserDatabase : () => onSelectTab('admin')}
@@ -344,7 +324,7 @@ export const Header: React.FC<HeaderProps> = ({
                 ? 'bg-white text-slate-800 border-slate-300 shadow-xs'
                 : 'bg-slate-900 text-slate-100 border-slate-700'
             }`}>
-              {currentRole === 'Admin' ? 'ADMINISTRATOR (TIER 3: UNRESTRICTED GOVERNANCE)' :
+              {isAdminRole ? 'ADMINISTRATOR (TIER 3: UNRESTRICTED GOVERNANCE)' :
                currentRole === 'Developer' ? 'DEVELOPER (TIER 2: WORKBENCH & INVOCATION)' :
                'GUEST (TIER 1: TELEMETRY ONLY)'}
             </span>

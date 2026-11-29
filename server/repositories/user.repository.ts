@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import type { UserRecord, SanitizedUser, UserApprovalStatus, UserRoleType } from '../types/index.ts';
-import { hashPassword, verifyPassword } from '../utils/crypto.ts';
+import { hashPassword, verifyPassword, maskEmail } from '../utils/crypto.ts';
 import { generateTotpSecret, generateRecoveryCodes } from '../../src/utils/mfa.ts';
 import { db } from '../db.ts';
 
@@ -45,6 +45,29 @@ class UserRepository {
       }
     }
 
+    const authEmail = typeof u.auth_email === 'string' && u.auth_email.trim() ? u.auth_email.trim().toLowerCase() : null;
+    const authEmailVerified = Boolean(u.auth_email_verified);
+    const authEmailApproved = Boolean(u.auth_email_approved);
+    const isAdmin = u.role === 'Admin' || u.role === 'Super Administrator' || u.role === 'Security Administrator';
+    const approvalExpiresAt: string | null = u.auth_email_approval_expires_at || null;
+    const approvalExpiresMs = approvalExpiresAt ? Date.parse(approvalExpiresAt) : NaN;
+    const monthlyExpired = Boolean(
+      !isAdmin &&
+        authEmailApproved &&
+        approvalExpiresAt &&
+        Number.isFinite(approvalExpiresMs) &&
+        approvalExpiresMs <= Date.now()
+    );
+    const daysRemaining =
+      !isAdmin && authEmailApproved && approvalExpiresAt && Number.isFinite(approvalExpiresMs)
+        ? Math.max(0, Math.ceil((approvalExpiresMs - Date.now()) / (24 * 60 * 60 * 1000)))
+        : null;
+    const expiryWarning = Boolean(!isAdmin && authEmailApproved && daysRemaining !== null && daysRemaining <= 3);
+    const totpEnrolled = Boolean(u.totp_enrolled || (typeof u.last_totp_step === 'number' && u.last_totp_step > 0));
+    const recExpiresAt: string | null = u.mfa_backup_codes_expires_at || null;
+    const recExpiresMs = recExpiresAt ? Date.parse(recExpiresAt) : NaN;
+    const recoveryCodesExpired = Boolean(recExpiresAt && Number.isFinite(recExpiresMs) && recExpiresMs <= Date.now());
+
     return {
       id: u.id,
       username: u.username,
@@ -52,11 +75,28 @@ class UserRepository {
       base_risk_score: u.base_risk_score,
       status: u.status,
       department: u.department,
-      email: u.email,
+      email: u.email ? maskEmail(u.email) : undefined,
+      auth_email: null,
+      authEmailMasked: authEmail ? maskEmail(authEmail) : null,
+      auth_email_verified: authEmailVerified,
+      auth_email_approved: authEmailApproved,
+      auth_email_approved_at: u.auth_email_approved_at || null,
+      auth_email_approved_by: u.auth_email_approved_by || null,
+      auth_email_approval_expires_at: approvalExpiresAt,
+      authEmailApprovalExpiresAt: approvalExpiresAt,
+      authEmailMonthlyExpired: monthlyExpired,
+      authEmailDaysRemaining: daysRemaining,
+      authEmailExpiryWarning: expiryWarning,
+      auth_email_renewal_requested_at: u.auth_email_renewal_requested_at || null,
+      emailMfaAvailable: Boolean(authEmail && authEmailVerified && authEmailApproved && !monthlyExpired),
       phone: u.phone,
       mfa_enabled: Boolean(u.mfa_enabled),
       mfa_enrolled: Boolean(u.mfa_enrolled),
+      totp_enrolled: totpEnrolled,
+      totpAvailable: totpEnrolled,
       mfa_backup_codes_remaining: backupCodesCount,
+      recoveryCodesExpiresAt: recExpiresAt,
+      recoveryCodesExpired,
       created_at: u.created_at || u.createdAt,
       approved_at: u.approved_at || u.approvedAt,
       approved_by: u.approved_by || u.approvedBy,
@@ -225,6 +265,34 @@ class UserRepository {
       fields.push('email = ?');
       values.push(updates.email);
     }
+    if (updates.auth_email !== undefined) {
+      fields.push('auth_email = ?');
+      values.push(updates.auth_email);
+    }
+    if (updates.auth_email_verified !== undefined) {
+      fields.push('auth_email_verified = ?');
+      values.push(updates.auth_email_verified ? 1 : 0);
+    }
+    if (updates.auth_email_approved !== undefined) {
+      fields.push('auth_email_approved = ?');
+      values.push(updates.auth_email_approved ? 1 : 0);
+    }
+    if (updates.auth_email_approved_at !== undefined) {
+      fields.push('auth_email_approved_at = ?');
+      values.push(updates.auth_email_approved_at);
+    }
+    if (updates.auth_email_approved_by !== undefined) {
+      fields.push('auth_email_approved_by = ?');
+      values.push(updates.auth_email_approved_by);
+    }
+    if (updates.auth_email_approval_expires_at !== undefined) {
+      fields.push('auth_email_approval_expires_at = ?');
+      values.push(updates.auth_email_approval_expires_at);
+    }
+    if (updates.auth_email_renewal_requested_at !== undefined) {
+      fields.push('auth_email_renewal_requested_at = ?');
+      values.push(updates.auth_email_renewal_requested_at);
+    }
     if (updates.phone !== undefined) {
       fields.push('phone = ?');
       values.push(updates.phone);
@@ -237,6 +305,10 @@ class UserRepository {
       fields.push('mfa_enrolled = ?');
       values.push(updates.mfa_enrolled ? 1 : 0);
     }
+    if (updates.totp_enrolled !== undefined) {
+      fields.push('totp_enrolled = ?');
+      values.push(updates.totp_enrolled ? 1 : 0);
+    }
     if (updates.mfa_secret !== undefined) {
       fields.push('mfa_secret = ?');
       values.push(updates.mfa_secret);
@@ -244,6 +316,10 @@ class UserRepository {
     if (updates.mfa_backup_codes !== undefined) {
       fields.push('mfa_backup_codes = ?');
       values.push(JSON.stringify(updates.mfa_backup_codes));
+    }
+    if (updates.mfa_backup_codes_expires_at !== undefined) {
+      fields.push('mfa_backup_codes_expires_at = ?');
+      values.push(updates.mfa_backup_codes_expires_at);
     }
     if (updates.last_totp_step !== undefined) {
       fields.push('last_totp_step = ?');
@@ -322,15 +398,24 @@ class UserRepository {
       status: (row.status as UserApprovalStatus) || 'APPROVED',
       department: row.department,
       email: row.email,
+      auth_email: row.auth_email || null,
+      auth_email_verified: Boolean(row.auth_email_verified),
+      auth_email_approved: Boolean(row.auth_email_approved),
+      auth_email_approved_at: row.auth_email_approved_at || null,
+      auth_email_approved_by: row.auth_email_approved_by || null,
+      auth_email_approval_expires_at: row.auth_email_approval_expires_at || null,
+      auth_email_renewal_requested_at: row.auth_email_renewal_requested_at || null,
       phone: row.phone,
       mfa_enabled: Boolean(row.mfa_enabled),
       mfa_enrolled: Boolean(row.mfa_enrolled),
+      totp_enrolled: Boolean(row.totp_enrolled || (typeof row.last_totp_step === 'number' && row.last_totp_step > 0)),
       mfa_secret: row.mfa_secret,
       mfa_backup_codes: Array.isArray(row.mfa_backup_codes)
         ? row.mfa_backup_codes
         : typeof row.mfa_backup_codes === 'string'
         ? JSON.parse(row.mfa_backup_codes)
         : [],
+      mfa_backup_codes_expires_at: row.mfa_backup_codes_expires_at || null,
       last_totp_step: row.last_totp_step || 0,
       created_at: row.created_at || row.createdAt || new Date().toISOString(),
       approved_at: row.approved_at || row.approvedAt,

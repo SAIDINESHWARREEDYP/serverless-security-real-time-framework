@@ -1,0 +1,27 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "serverless-securityverification-admin",
+  "main": "src/adminWorkerEntry.ts",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "serverless-security-d1",
+      "database_id": "703e0f39-d179-43c1-9c95-2ba30aef99c4",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ADMIN_SESSION_DO",
+        "class_name": "AdminSessionDO",
+        "script_name": "serverless-securityverification"
+      }
+    ]
+  },
+  "vars": {
+    "ENVIRONMENT": "production"
+  }
+}

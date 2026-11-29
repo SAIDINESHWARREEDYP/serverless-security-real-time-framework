@@ -25,7 +25,8 @@ import {
   KeyRound,
   ShieldCheck,
   Layers,
-  Sliders
+  Sliders,
+  LifeBuoy
 } from 'lucide-react';
 import { FeatureTabId } from './Header.tsx';
 import { AuthSession } from '../types.ts';
@@ -62,6 +63,7 @@ interface SidebarNavigationProps {
   onOpenCloudGuide: () => void;
   onOpenDbModal: () => void;
   onOpenAuthModal: () => void;
+  onOpenRecoveryCodesMenu?: () => void;
   onOpenSecurityReport?: () => void;
   onOpenRbacModal?: () => void;
   onLogout?: () => void;
@@ -84,6 +86,7 @@ export const SidebarNavigation: React.FC<SidebarNavigationProps> = ({
   onOpenCloudGuide,
   onOpenDbModal,
   onOpenAuthModal,
+  onOpenRecoveryCodesMenu,
   onOpenSecurityReport,
   onOpenRbacModal,
   onLogout,
@@ -367,20 +370,41 @@ export const SidebarNavigation: React.FC<SidebarNavigationProps> = ({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                onClose();
-                onOpenAuthModal();
-              }}
-              className={`text-xs font-mono font-medium px-3 py-1.5 rounded-xl border transition-all shrink-0 ${
-                isLight
-                  ? 'bg-white hover:bg-slate-100 text-slate-800 border-slate-300 shadow-xs'
-                  : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700 hover:border-slate-500'
-              }`}
-            >
-              Switch Role
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                data-testid="sidebar-recovery-codes-btn"
+                onClick={() => {
+                  onClose();
+                  if (onOpenRecoveryCodesMenu) onOpenRecoveryCodesMenu();
+                  else onOpenAuthModal();
+                }}
+                className={`text-[11px] font-mono font-semibold px-2.5 py-1.5 rounded-xl border transition-all flex items-center gap-1.5 cursor-pointer ${
+                  isLight
+                    ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300 shadow-xs'
+                    : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border-amber-500/40'
+                }`}
+                title="View recovery codes status, 24-hour expiration, refresh 7 codes & notify admin"
+              >
+                <LifeBuoy className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                <span>Recovery Codes (7 · 24h)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenAuthModal();
+                }}
+                className={`text-xs font-mono font-medium px-3 py-1.5 rounded-xl border transition-all shrink-0 cursor-pointer ${
+                  isLight
+                    ? 'bg-white hover:bg-slate-100 text-slate-800 border-slate-300 shadow-xs'
+                    : 'bg-slate-900 hover:bg-slate-800 text-slate-200 border-slate-700 hover:border-slate-500'
+                }`}
+              >
+                Switch Role
+              </button>
+            </div>
           </div>
 
           {/* Real-time JWT Session Countdown Timer & Visual Expiration Alerts */}

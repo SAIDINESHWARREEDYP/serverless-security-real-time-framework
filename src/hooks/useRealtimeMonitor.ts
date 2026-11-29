@@ -7,11 +7,12 @@ interface RealtimeMonitorOptions {
   onNewLog?: (log: SecurityAuditLog) => void;
   onNewAlert?: (alert: any) => void;
   onIncidentUpdate?: (incident: any) => void;
+  onGovernanceUpdate?: (event: any) => void;
   pollingIntervalMs?: number;
 }
 
 export function useRealtimeMonitor(options: RealtimeMonitorOptions = {}) {
-  const { onNewLog, onNewAlert, onIncidentUpdate, pollingIntervalMs = 4000 } = options;
+  const { onNewLog, onNewAlert, onIncidentUpdate, onGovernanceUpdate, pollingIntervalMs = 4000 } = options;
   const [connectionStatus, setConnectionStatus] = useState<RealtimeConnectionStatus>('RECONNECTING');
   const [lastServerTime, setLastServerTime] = useState<string>(new Date().toISOString());
   const [streamEventsCount, setStreamEventsCount] = useState<number>(0);
@@ -20,12 +21,14 @@ export function useRealtimeMonitor(options: RealtimeMonitorOptions = {}) {
   const onNewLogRef = useRef(onNewLog);
   const onNewAlertRef = useRef(onNewAlert);
   const onIncidentUpdateRef = useRef(onIncidentUpdate);
+  const onGovernanceUpdateRef = useRef(onGovernanceUpdate);
 
   useEffect(() => {
     onNewLogRef.current = onNewLog;
     onNewAlertRef.current = onNewAlert;
     onIncidentUpdateRef.current = onIncidentUpdate;
-  }, [onNewLog, onNewAlert, onIncidentUpdate]);
+    onGovernanceUpdateRef.current = onGovernanceUpdate;
+  }, [onNewLog, onNewAlert, onIncidentUpdate, onGovernanceUpdate]);
 
   // Set of seen event IDs to prevent duplicate processing (bounded to prevent memory growth)
   const processedEventIdsRef = useRef<Set<string>>(new Set());
@@ -86,6 +89,21 @@ export function useRealtimeMonitor(options: RealtimeMonitorOptions = {}) {
       if (trackAndCheckProcessed(eventKey)) {
         setStreamEventsCount((prev) => prev + 1);
         onIncidentUpdateRef.current?.(event.data);
+      }
+    } else if (
+      event.type === 'EMAIL_GOVERNANCE_UPDATED' ||
+      event.type === 'RECOVERY_CODES_UPDATED' ||
+      event.type === 'TOTP_STATUS_UPDATED' ||
+      event.type === 'ADMIN_PANIC_REVOKE' ||
+      event.type === 'ADMIN_PERIMETER_UPDATED'
+    ) {
+      const eventKey = `gov_${event.type}_${event.timestamp || ''}_${JSON.stringify(event.data || {}).slice(0, 64)}`;
+      if (trackAndCheckProcessed(eventKey)) {
+        setStreamEventsCount((prev) => prev + 1);
+        onGovernanceUpdateRef.current?.(event);
+        if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('secops-realtime-update', { detail: event }));
+        }
       }
     }
   }, []);

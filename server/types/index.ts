@@ -23,11 +23,20 @@ export interface UserRecord {
   status: UserApprovalStatus;
   department?: string;
   email?: string;
+  auth_email?: string | null;
+  auth_email_verified?: boolean;
+  auth_email_approved?: boolean;
+  auth_email_approved_at?: string | null;
+  auth_email_approved_by?: string | null;
+  auth_email_approval_expires_at?: string | null;
+  auth_email_renewal_requested_at?: string | null;
   phone?: string;
   mfa_enabled: boolean;
   mfa_enrolled?: boolean;
+  totp_enrolled?: boolean;
   mfa_secret?: string; // Stored securely, never returned in API responses
   mfa_backup_codes?: string[]; // Hashed or securely kept
+  mfa_backup_codes_expires_at?: string | null;
   last_totp_step?: number;
   created_at: string;
   approved_at?: string;
@@ -44,10 +53,27 @@ export interface SanitizedUser {
   status: UserApprovalStatus;
   department?: string;
   email?: string;
+  auth_email?: string | null;
+  authEmailMasked?: string | null;
+  auth_email_verified?: boolean;
+  auth_email_approved?: boolean;
+  auth_email_approved_at?: string | null;
+  auth_email_approved_by?: string | null;
+  auth_email_approval_expires_at?: string | null;
+  authEmailApprovalExpiresAt?: string | null;
+  authEmailMonthlyExpired?: boolean;
+  authEmailDaysRemaining?: number | null;
+  authEmailExpiryWarning?: boolean;
+  auth_email_renewal_requested_at?: string | null;
+  emailMfaAvailable?: boolean;
   phone?: string;
   mfa_enabled: boolean;
   mfa_enrolled?: boolean;
+  totp_enrolled?: boolean;
+  totpAvailable?: boolean;
   mfa_backup_codes_remaining?: number;
+  recoveryCodesExpiresAt?: string | null;
+  recoveryCodesExpired?: boolean;
   created_at: string;
   approved_at?: string;
   approved_by?: string;
@@ -62,6 +88,7 @@ export interface SessionRecord {
   role: UserRoleType;
   session_token: string;
   status: 'active' | 'revoked' | 'expired';
+  revocation_epoch?: number;
   ip_address?: string;
   user_agent?: string;
   created_at: string;

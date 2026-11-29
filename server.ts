@@ -4,6 +4,9 @@ import { requestIdMiddleware } from './server/middleware/requestId.ts';
 import { apiBurstRateLimitMiddleware } from './server/middleware/rateLimiter.ts';
 import { errorHandlerMiddleware } from './server/middleware/errorHandler.ts';
 import rootRouter from './server/routes/index.ts';
+import { expressAuditForwarder, expressD1Adapter } from './server/routes/adminSecurity.routes.ts';
+import { HoneypotWorker } from './src/security/honeypotWorker.ts';
+import { auditRepository } from './server/repositories/audit.repository.ts';
 import { CONFIG } from './server/config/env.ts';
 import { logger } from './server/utils/logger.ts';
 
@@ -39,7 +42,7 @@ app.use((req, res, next) => {
   }
 
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Request-ID, X-Simulate-Fault');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Request-ID, X-Simulate-Fault, X-Gmail-Access-Token, X-Admin-Session-ID, Cf-Access-Jwt-Assertion');
   res.header('Access-Control-Expose-Headers', 'X-Verification-Latency-MS, X-Security-Verification-Duration-MS, Server-Timing, X-Verification-Decision, X-Verification-Risk-Score, X-Request-ID, X-Verification-Trace-ID');
   res.header('X-Content-Type-Options', 'nosniff');
   res.header('X-Frame-Options', 'SAMEORIGIN');
@@ -52,6 +55,51 @@ app.use((req, res, next) => {
 
 // Request Tracing & Correlation ID Injection
 app.use(requestIdMiddleware);
+
+// HoneypotWorker: Monitor decoy paths and enforce temporary IP blocks without exposing secrets
+app.use(async (req, res, next) => {
+  try {
+    const reqPath = (req.path || '/').toLowerCase();
+    const clientIp = (
+      (typeof req.headers['x-forwarded-for'] === 'string' && req.headers['x-forwarded-for'].split(',')[0]?.trim()) ||
+      req.ip ||
+      '127.0.0.1'
+    );
+
+    if (HoneypotWorker.isDecoyPath(reqPath)) {
+      const trapped = await HoneypotWorker.handleDecoyHit({
+        db: expressD1Adapter,
+        path: reqPath,
+        method: req.method,
+        sourceIp: clientIp,
+        userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        headersSummary: {
+          host: String(req.headers.host || ''),
+          referer: String(req.headers.referer || '')
+        },
+        forwardMainAudit: expressAuditForwarder,
+        notifySse: (ev) => auditRepository.broadcast(ev)
+      });
+      return res.status(trapped.status).json(trapped.body);
+    }
+
+    // Controlled IP block check (skips admin security telemetry routes so Admin can inspect blocked IPs, and skips loopback unless forwarded IP is blocked)
+    const isLoopback = clientIp === '127.0.0.1' || clientIp === '::1' || clientIp === '::ffff:127.0.0.1';
+    if (!isLoopback && !reqPath.startsWith('/api/admin/')) {
+      const ipStatus = await HoneypotWorker.isIpBlocked(expressD1Adapter, clientIp);
+      if (ipStatus.blocked) {
+        return res.status(403).json({
+          error: 'Forbidden',
+          code: 'EDGE_IP_TEMP_BLOCKED',
+          blockedUntil: ipStatus.blockedUntil
+        });
+      }
+    }
+    next();
+  } catch {
+    next();
+  }
+});
 
 // API Burst Rate Limiting
 app.use('/api', apiBurstRateLimitMiddleware);

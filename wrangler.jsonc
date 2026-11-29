@@ -12,6 +12,26 @@
       "migrations_dir": "migrations"
     }
   ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ADMIN_SESSION_DO",
+        "class_name": "AdminSessionDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["AdminSessionDO"]
+    }
+  ],
+  "services": [
+    {
+      "binding": "ADMIN_WORKER",
+      "service": "serverless-securityverification-admin"
+    }
+  ],
   "vars": {
     "ENVIRONMENT": "production",
     "ZERO_TRUST_ORIGIN": "https://serverless-securityverification.ai.studio"

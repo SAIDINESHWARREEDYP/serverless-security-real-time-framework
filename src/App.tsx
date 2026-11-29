@@ -1,10 +1,10 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Header, FeatureTabId } from './components/Header.tsx';
 import { SimulationControl } from './components/SimulationControl.tsx';
 import { AuditLogStream } from './components/AuditLogStream.tsx';
 import { SecurityArchitectureModal } from './components/SecurityArchitectureModal.tsx';
 import { CloudGuideModal } from './components/CloudGuideModal.tsx';
-import { AuthModal } from './components/AuthModal.tsx';
+import { AuthModal, AuthModalTab } from './components/AuthModal.tsx';
 import { ThreatSummaryCard } from './components/ThreatSummaryCard.tsx';
 import { SystemHealthDashboard } from './components/SystemHealthDashboard.tsx';
 import { AdminCommandCenter } from './components/AdminCommandCenter.tsx';
@@ -27,6 +27,7 @@ import { HelpTechnicalDocsModal } from './components/HelpTechnicalDocsModal.tsx'
 import { useRealtimeMonitor } from './hooks/useRealtimeMonitor.ts';
 import { useTheme } from './context/ThemeContext.tsx';
 import { getSectionMetaForTab } from './utils/sectionThemes.ts';
+import { getGmailAccessToken, normalizeAndValidateAuthEmailClient } from './utils/gmailMfaDelivery.ts';
 import {
   User,
   FunctionRule,
@@ -35,7 +36,8 @@ import {
   SystemOverview,
   AuthSession,
   SecurityPolicyConfig,
-  AnomalyAlert
+  AnomalyAlert,
+  DailyActivityPoint
 } from './types.ts';
 import {
   ShieldCheck,
@@ -53,9 +55,12 @@ import {
   Cloud,
   ExternalLink,
   Bot,
-  FileText
+  FileText,
+  CheckCircle2,
+  ShieldAlert,
+  X
 } from 'lucide-react';
-import { setActiveAuthToken, getAuthRequestHeaders } from './utils/authTokenStore.ts';
+import { setActiveAuthToken, setActiveAdminSessionId, getAuthRequestHeaders } from './utils/authTokenStore.ts';
 
 export default function App() {
   const { theme } = useTheme();
@@ -76,6 +81,8 @@ export default function App() {
   ]);
 
   const [logs, setLogs] = useState<SecurityAuditLog[]>([]);
+  const [dailyActivitySeries, setDailyActivitySeries] = useState<DailyActivityPoint[]>([]);
+  const seenRealtimeIdsRef = useRef<Set<string>>(new Set());
   const [selectedUser, setSelectedUser] = useState<string>('secops_admin');
   const [selectedRoute, setSelectedRoute] = useState<string>('getDashboardMetrics');
   const [isFiring, setIsFiring] = useState<boolean>(false);
@@ -84,6 +91,7 @@ export default function App() {
   const [isDbModalOpen, setIsDbModalOpen] = useState<boolean>(false);
   const [isCloudGuideOpen, setIsCloudGuideOpen] = useState<boolean>(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState<boolean>(false);
+  const [authModalInitialTab, setAuthModalInitialTab] = useState<AuthModalTab | undefined>(undefined);
   const [isSecurityReportOpen, setIsSecurityReportOpen] = useState<boolean>(false);
   const [isUserDbModalOpen, setIsUserDbModalOpen] = useState<boolean>(false);
   const [isRbacModalOpen, setIsRbacModalOpen] = useState<boolean>(false);
@@ -103,10 +111,19 @@ export default function App() {
 
   // Authenticated session state - initialized to null so Zero-Trust Login Gateway is displayed first
   const [currentSession, setCurrentSession] = useState<AuthSession | null>(null);
+  const [emailVerifyBanner, setEmailVerifyBanner] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
 
   // Keep in-memory auth token store synchronized and log lifecycle transitions
   useEffect(() => {
     setActiveAuthToken(currentSession?.token || null);
+    if (!currentSession) {
+      setActiveAdminSessionId(null);
+    } else if (currentSession.adminSessionId !== undefined) {
+      setActiveAdminSessionId(currentSession.adminSessionId || null);
+    }
     if (currentSession) {
       console.log('%c[AUTH_STATE_TRANSITION] ✅ Authenticated Session Active', 'color: #10b981; font-weight: bold;', {
         username: currentSession.user.username,
@@ -134,10 +151,30 @@ export default function App() {
 
   // Real-time SSE streaming monitor with fallback
   const handleRealtimeNewLog = useCallback((newLog: SecurityAuditLog) => {
+    if (seenRealtimeIdsRef.current.has(newLog.id)) return;
+    seenRealtimeIdsRef.current.add(newLog.id);
+    if (seenRealtimeIdsRef.current.size > 1000) {
+      const oldest = seenRealtimeIdsRef.current.values().next().value;
+      if (oldest) seenRealtimeIdsRef.current.delete(oldest);
+    }
+
     setLogs(prev => {
       if (prev.some(l => l.id === newLog.id)) return prev;
       return [newLog, ...prev].slice(0, 500);
     });
+    const dayKey = (newLog.timestamp || new Date().toISOString()).slice(0, 10);
+    setDailyActivitySeries(series =>
+      series.map(pt =>
+        pt.date === dayKey
+          ? {
+              ...pt,
+              blockedRequests: pt.blockedRequests + (newLog.status === 'BLOCKED' ? 1 : 0),
+              allowedRequests: pt.allowedRequests + (newLog.status === 'ALLOWED' ? 1 : 0),
+              totalRequests: pt.totalRequests + 1
+            }
+          : pt
+      )
+    );
     setTerminalLogs(prev => [
       ...prev.slice(-249),
       {
@@ -149,13 +186,23 @@ export default function App() {
     ]);
   }, []);
 
+  const fetchOverviewRef = useRef<(() => void) | null>(null);
+  const panicRevokeHandlerRef = useRef<((event: any) => void) | null>(null);
+
   const realtime = useRealtimeMonitor({
-    onNewLog: handleRealtimeNewLog
+    onNewLog: handleRealtimeNewLog,
+    onGovernanceUpdate: useCallback((event: any) => {
+      if (event?.type === 'ADMIN_PANIC_REVOKE') {
+        panicRevokeHandlerRef.current?.(event);
+      }
+      fetchOverviewRef.current?.();
+    }, [])
   });
 
   // IAM inline form state for real-time any user
   const [inlineUsername, setInlineUsername] = useState('');
   const [inlinePassword, setInlinePassword] = useState('');
+  const [inlineAuthEmail, setInlineAuthEmail] = useState('');
   const [inlineRole, setInlineRole] = useState<'Admin' | 'Developer' | 'Guest'>('Developer');
   const [inlineRisk, setInlineRisk] = useState<number>(20);
   const [inlineLoading, setInlineLoading] = useState(false);
@@ -371,6 +418,9 @@ export default function App() {
           setLogs(data.logs);
         }
         if (data && data.policyConfig) setPolicyConfig(data.policyConfig);
+        if (data && Array.isArray(data.dailyActivitySeries)) {
+          setDailyActivitySeries(data.dailyActivitySeries);
+        }
       }
     } catch {
       // Non-blocking connection retry (e.g. during server reload or brief offline pause)
@@ -378,6 +428,27 @@ export default function App() {
       setIsRefreshing(false);
     }
   }, []);
+
+  useEffect(() => {
+    fetchOverviewRef.current = fetchOverview;
+  }, [fetchOverview]);
+
+  useEffect(() => {
+    panicRevokeHandlerRef.current = (event: any) => {
+      const epoch = event?.data?.newEpoch;
+      setCurrentSession((prev) => {
+        if (!prev) return prev;
+        setActiveAdminSessionId(null);
+        setActiveAuthToken(null);
+        return null;
+      });
+      setIsAuthModalOpen(true);
+      addTerminalLog(
+        'alert',
+        `[PANIC REVOCATION] Global revocation epoch bumped${epoch ? ` to #${epoch}` : ''}. Active session terminated; please re-authenticate.`
+      );
+    };
+  }, [addTerminalLog]);
 
   useEffect(() => {
     let isMounted = true;
@@ -392,6 +463,47 @@ export default function App() {
       isMounted = false;
       clearInterval(interval);
     };
+  }, [fetchOverview]);
+
+  // Verify single-use ?verifyEmailToken=... link on initial mount without leaving token in URL history
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get('verifyEmailToken');
+    if (!token) return;
+
+    window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+
+    fetch('/api/auth/email/verify-ownership', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token })
+    })
+      .then((res) => res.json().then((data) => ({ ok: res.ok, data })))
+      .then(({ ok, data }) => {
+        if (ok && data.success) {
+          setEmailVerifyBanner({
+            type: 'success',
+            text:
+              data.message ||
+              (data.requiresAdminApproval
+                ? `Email ownership verified for ${data.username} (${data.maskedEmail}). Awaiting SecOps Administrator approval before Email MFA activates.`
+                : `Administrator email ownership verified (${data.maskedEmail}). Email MFA is now active.`)
+          });
+          fetchOverview();
+        } else {
+          setEmailVerifyBanner({
+            type: 'error',
+            text: data.error || 'Email verification link is invalid, expired, or already used.'
+          });
+        }
+      })
+      .catch((err) => {
+        setEmailVerifyBanner({
+          type: 'error',
+          text: err?.message || 'Network error while verifying email ownership link.'
+        });
+      });
   }, [fetchOverview]);
 
   // Initial welcome logs
@@ -454,15 +566,36 @@ export default function App() {
 
       const pipelineResponse = await fetch(`/api/${route}`, {
         method: 'GET',
-        headers: {
+        headers: getAuthRequestHeaders({
           Authorization: `Bearer ${bearerToken}`
-        }
+        })
       });
 
-      const pipelineData = await pipelineResponse.json();
+      const pipelineData = await pipelineResponse.json().catch(() => ({}));
       const latencyMs = pipelineData.metrics?.verification_latency_ms
         ?? pipelineResponse.headers.get('x-verification-latency-ms')
         ?? pipelineResponse.headers.get('x-security-verification-duration-ms');
+
+      const isRevokedOrEpochInvalidated =
+        (pipelineResponse.status === 401 || pipelineResponse.status === 403) &&
+        (pipelineData.revoked === true ||
+          pipelineData.errorCode === 'ADMIN_SESSION_REVOKED' ||
+          pipelineData.errorCode === 'ADMIN_SESSION_EPOCH_INVALIDATED' ||
+          String(pipelineData.error || pipelineData.detail || '').toLowerCase().includes('revoked') ||
+          String(pipelineData.error || pipelineData.detail || '').toLowerCase().includes('epoch'));
+
+      if (isRevokedOrEpochInvalidated) {
+        addTerminalLog(
+          'alert',
+          `[SESSION REVOKED] ${pipelineData.error || 'Token or Admin session invalidated by revocation epoch. Terminating local session.'}`
+        );
+        setCurrentSession(null);
+        setActiveAdminSessionId(null);
+        setActiveAuthToken(null);
+        setIsAuthModalOpen(true);
+        await fetchOverview();
+        return;
+      }
 
       if (latencyMs !== undefined && latencyMs !== null) {
         addTerminalLog(
@@ -490,15 +623,10 @@ export default function App() {
         addTerminalLog('success', `[RESPONSE DATA]: ${JSON.stringify(pipelineData, null, 2)}`);
       } else {
         if (pipelineResponse.status === 401) {
-          const isExplicitRevocation = String(pipelineData.error || pipelineData.detail || '').toLowerCase().includes('revoked');
-          if (isExplicitRevocation) {
-            addTerminalLog('alert', '[SESSION REVOKED] Token invalidated at database level by Administrator. Session terminated.');
-            if (currentSession && currentSession.user.username === user) {
-              setCurrentSession(null);
-            }
-          } else {
-            addTerminalLog('alert', `[UNAUTHORIZED 401] Access rejected by edge authorizer: ${pipelineData.error || pipelineData.detail || 'Invalid clearance'}`);
-          }
+          addTerminalLog(
+            'alert',
+            `[UNAUTHORIZED 401] Access rejected by edge authorizer: ${pipelineData.error || pipelineData.detail || 'Invalid clearance'}`
+          );
         }
         addTerminalLog(
           'alert',
@@ -612,6 +740,13 @@ export default function App() {
       setInlineMsg({ type: 'error', text: 'Password must be at least 8 characters.' });
       return;
     }
+
+    const emailCheck = normalizeAndValidateAuthEmailClient(inlineAuthEmail);
+    if (!emailCheck.valid) {
+      setInlineMsg({ type: 'error', text: emailCheck.error || 'Invalid Authentication Email address.' });
+      return;
+    }
+
     setInlineLoading(true);
     setInlineMsg(null);
 
@@ -619,15 +754,22 @@ export default function App() {
       const clean = inlineUsername.trim().toLowerCase().replace(/\s+/g, '_');
       const isAdminCaller = currentSession?.user?.role === 'Admin' || currentSession?.user?.role === 'Super Administrator' || currentSession?.user?.role === 'Security Administrator';
       const targetEndpoint = isAdminCaller ? '/api/system/users' : '/api/register';
+      const reqHeaders = getAuthRequestHeaders({ 'Content-Type': 'application/json' });
+      const transientToken = getGmailAccessToken();
+      if (transientToken) {
+        reqHeaders['X-Gmail-Access-Token'] = transientToken;
+      }
+
       const res = await fetch(targetEndpoint, {
         method: 'POST',
-        headers: getAuthRequestHeaders({ 'Content-Type': 'application/json' }),
+        headers: reqHeaders,
         body: JSON.stringify({
           username: clean,
           password: inlinePassword,
           role: inlineRole,
           base_risk_score: Number(inlineRisk),
-          status: isAdminCaller ? 'APPROVED' : undefined
+          status: isAdminCaller ? 'APPROVED' : undefined,
+          authEmail: emailCheck.normalized
         })
       });
       const data = await res.json();
@@ -648,16 +790,27 @@ export default function App() {
           return [...prev, newUser];
         });
 
+        const emailAssocNote = data.emailAssociation?.requested
+          ? data.emailAssociation.verificationEmailSent
+            ? ` Verification email accepted for [${emailCheck.normalized}] (pending ownership click & Admin approval).`
+            : ` Pending email association logged for [${emailCheck.normalized}] (${data.emailAssociation.deliveryError || 'awaiting email dispatch'}).`
+          : '';
+
         setInlineMsg({
           type: 'success',
-          text: statusValue === 'PENDING_APPROVAL'
-            ? `Identity [${clean}] registered and queued for Administrator approval.`
-            : `Identity [${clean}] provisioned and persisted in database!`
+          text:
+            (statusValue === 'PENDING_APPROVAL'
+              ? `Identity [${clean}] registered and queued for Administrator approval.`
+              : `Identity [${clean}] provisioned and persisted in database!`) + emailAssocNote
         });
         setInlineUsername('');
         setInlinePassword('');
+        setInlineAuthEmail('');
         await fetchOverview();
-        addTerminalLog('success', `[IAM] User [${clean}] (${inlineRole}) provisioned (${statusValue}).`);
+        addTerminalLog(
+          'success',
+          `[IAM] User [${clean}] (${inlineRole}) provisioned (${statusValue})${emailCheck.normalized ? ` with pending authEmail ${emailCheck.normalized}` : ''}.`
+        );
       } else {
         setInlineMsg({ type: 'error', text: data.error || 'Failed to register identity.' });
       }
@@ -814,17 +967,37 @@ export default function App() {
   };
 
   const handleAddUser = async (userData: any) => {
+    const emailCheck = normalizeAndValidateAuthEmailClient(userData?.authEmail || userData?.email);
+    if (!emailCheck.valid) {
+      throw new Error(emailCheck.error || 'Invalid Authentication Email address.');
+    }
+
+    const reqHeaders = getAuthRequestHeaders({ 'Content-Type': 'application/json' });
+    const transientToken = getGmailAccessToken();
+    if (transientToken) {
+      reqHeaders['X-Gmail-Access-Token'] = transientToken;
+    }
+
+    const payload = {
+      ...userData,
+      ...(emailCheck.normalized ? { authEmail: emailCheck.normalized } : {})
+    };
+
     const res = await fetch('/api/system/users', {
       method: 'POST',
-      headers: getAuthRequestHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify(userData)
+      headers: reqHeaders,
+      body: JSON.stringify(payload)
     });
+    const d = await res.json();
     if (!res.ok) {
-      const d = await res.json();
       throw new Error(d.error || 'Failed to save identity');
     }
     await fetchOverview();
-    addTerminalLog('success', `[IAM DATABASE] Saved identity [${userData.username}] to database.`);
+    addTerminalLog(
+      'success',
+      `[IAM DATABASE] Saved identity [${userData.username}] to database${d?.emailAssociation?.requested ? ` (pending email verification for ${emailCheck.normalized})` : ''}.`
+    );
+    return d;
   };
 
   const handleDeleteUser = async (username: string) => {
@@ -863,7 +1036,10 @@ export default function App() {
           onOpenDbModal={() => setIsDbModalOpen(true)}
           onOpenCloudGuide={() => setIsCloudGuideOpen(true)}
           currentSession={currentSession}
-          onOpenAuthModal={() => setIsAuthModalOpen(true)}
+          onOpenAuthModal={() => {
+            setAuthModalInitialTab(currentSession ? 'account' : 'login');
+            setIsAuthModalOpen(true);
+          }}
           activeTab={activeTab}
           onSelectTab={setActiveTab}
           onOpenSidebar={() => setIsSidebarOpen(true)}
@@ -897,7 +1073,14 @@ export default function App() {
           pendingApprovalCount={pendingApprovalCount}
           onOpenCloudGuide={() => setIsCloudGuideOpen(true)}
           onOpenDbModal={() => setIsDbModalOpen(true)}
-          onOpenAuthModal={() => setIsAuthModalOpen(true)}
+          onOpenAuthModal={() => {
+            setAuthModalInitialTab(currentSession ? 'account' : 'login');
+            setIsAuthModalOpen(true);
+          }}
+          onOpenRecoveryCodesMenu={() => {
+            setAuthModalInitialTab('recovery');
+            setIsAuthModalOpen(true);
+          }}
           onOpenSecurityReport={() => setIsSecurityReportOpen(true)}
           onOpenRbacModal={() => setIsRbacModalOpen(true)}
           onLogout={handleLogout}
@@ -906,6 +1089,38 @@ export default function App() {
           onToggleEmergencyLockdown={handleToggleEmergencyLockdown}
           isEmergencyLockdownActive={isEmergencyLockdown}
         />
+
+        {emailVerifyBanner && (
+          <div
+            role="status"
+            className={`p-3.5 rounded-2xl border flex items-start justify-between gap-3 text-xs shadow-lg ${
+              emailVerifyBanner.type === 'success'
+                ? theme === 'light'
+                  ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                  : 'bg-emerald-950/50 border-emerald-500/40 text-emerald-200'
+                : theme === 'light'
+                ? 'bg-rose-50 border-rose-300 text-rose-900'
+                : 'bg-rose-950/50 border-rose-500/40 text-rose-200'
+            }`}
+          >
+            <div className="flex items-start gap-2.5">
+              {emailVerifyBanner.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-500" />
+              ) : (
+                <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
+              )}
+              <span className="font-medium leading-relaxed">{emailVerifyBanner.text}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setEmailVerifyBanner(null)}
+              aria-label="Dismiss email verification message"
+              className="p-1 rounded hover:bg-black/10 cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
 
         {/* If no active session, show the Zero-Trust Login Gateway */}
         {!currentSession ? (
@@ -1037,6 +1252,8 @@ export default function App() {
               <AICloudThreatShield
                 currentUsername={currentSession.user.username}
                 userRole={currentSession.user.role}
+                policyConfig={policyConfig}
+                onApplyPolicyConfig={handleUpdatePolicyConfig}
               />
             )}
 
@@ -1067,6 +1284,7 @@ export default function App() {
                     logs={logs}
                     policyConfig={policyConfig}
                     realtimeTelemetry={realtime}
+                    dailyActivitySeries={dailyActivitySeries}
                     userRole={currentSession.user.role}
                     onLogsMutated={fetchOverview}
                     onOpenSecurityReport={() => setIsSecurityReportOpen(true)}
@@ -1302,6 +1520,23 @@ export default function App() {
                             <option value="Developer">Developer (Deploy &amp; Logs Tier 2)</option>
                             <option value="Guest">Guest (Read-Only Tier 1)</option>
                           </select>
+                        </div>
+
+                        <div>
+                          <label className={`block text-xs font-semibold mb-1 uppercase tracking-wider ${
+                            theme === 'light' ? 'text-slate-700' : 'text-slate-300'
+                          }`}>
+                            Authentication Email (Optional)
+                          </label>
+                          <input
+                            type="email"
+                            value={inlineAuthEmail}
+                            onChange={(e) => setInlineAuthEmail(e.target.value)}
+                            placeholder="user@domain.com — optional MFA email"
+                            className={`w-full p-2.5 border text-xs rounded-lg focus:outline-none focus:border-blue-500 font-mono ${
+                              theme === 'light' ? 'bg-white border-slate-300 text-slate-900' : 'bg-slate-950 border-slate-800 text-white'
+                            }`}
+                          />
                         </div>
 
                         <div>
@@ -1600,6 +1835,7 @@ export default function App() {
                     logs={logs}
                     policyConfig={policyConfig}
                     realtimeTelemetry={realtime}
+                    dailyActivitySeries={dailyActivitySeries}
                     userRole={currentSession.user.role}
                     onLogsMutated={fetchOverview}
                     onOpenSecurityReport={() => setIsSecurityReportOpen(true)}
@@ -1758,7 +1994,11 @@ export default function App() {
       {/* Modals */}
       <AuthModal
         isOpen={isAuthModalOpen}
-        onClose={() => setIsAuthModalOpen(false)}
+        initialTab={authModalInitialTab}
+        onClose={() => {
+          setIsAuthModalOpen(false);
+          setAuthModalInitialTab(undefined);
+        }}
         users={users}
         currentSession={currentSession}
         onLoginSuccess={(session, isNewUser) => {

@@ -22,12 +22,24 @@ import {
   Lock,
   ArrowRight,
   QrCode,
-  Smartphone
+  Smartphone,
+  Mail,
+  LifeBuoy,
+  Download,
+  Trash2,
+  Send,
+  Camera,
+  BellRing
 } from 'lucide-react';
 import { User, AuthSession, MfaPendingChallenge } from '../types.ts';
 import { MfaVerificationCard } from './MfaVerificationCard.tsx';
 import { MfaEnrollmentPanel, MfaEnrollmentPayload } from './MfaEnrollmentPanel.tsx';
+import { AuthenticatorQrComponent } from './AuthenticatorQrComponent.tsx';
+import { PersonalEmailMfaCard } from './PersonalEmailMfaCard.tsx';
+import { getGmailAccessToken, normalizeAndValidateAuthEmailClient } from '../utils/gmailMfaDelivery.ts';
 import { useTheme } from '../context/ThemeContext.tsx';
+
+export type AuthModalTab = 'account' | 'login' | 'register' | 'principals' | 'token' | 'recovery';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -36,6 +48,7 @@ interface AuthModalProps {
   currentSession: AuthSession | null;
   onLoginSuccess: (session: AuthSession, isNewUser?: boolean) => void;
   onLogout: () => void;
+  initialTab?: AuthModalTab;
 }
 
 // Zero-Trust Username Validation Rule:
@@ -63,7 +76,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   users,
   currentSession,
   onLoginSuccess,
-  onLogout
+  onLogout,
+  initialTab
 }) => {
   const { isLight } = useTheme();
   // Input states - no preset hardcoded bypasses
@@ -72,7 +86,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   );
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [activeTab, setActiveTab] = useState<'account' | 'login' | 'register' | 'principals' | 'token'>(currentSession ? 'account' : 'login');
+  const [activeTab, setActiveTab] = useState<AuthModalTab>(() => {
+    if (initialTab && (currentSession || (initialTab !== 'account' && initialTab !== 'recovery'))) {
+      return initialTab;
+    }
+    return currentSession ? 'account' : 'login';
+  });
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -93,7 +112,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [regRisk, setRegRisk] = useState<number>(20);
   const [regDept, setRegDept] = useState('Cloud Platform Engineering');
   const [regPassword, setRegPassword] = useState('');
+  const [regEmail, setRegEmail] = useState('');
   const [regJustification, setRegJustification] = useState('Self-service zero-trust identity onboarding');
+  const [regEmailAssocStatus, setRegEmailAssocStatus] = useState<{
+    requested?: boolean;
+    verificationEmailSent?: boolean;
+    deliveryError?: string;
+  } | null>(null);
 
   // Pending Admin Approval State
   const [pendingApprovalUser, setPendingApprovalUser] = useState<{
@@ -108,10 +133,188 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [registeredEnrollment, setRegisteredEnrollment] = useState<MfaEnrollmentPayload | null>(null);
   const pendingPasswordRef = React.useRef<string | null>(null);
 
-  // Logged-in Authenticator Setup / Re-Key State
-  const [accountMfaSetup, setAccountMfaSetup] = useState<MfaEnrollmentPayload | null>(null);
-  const [setupMfaLoading, setSetupMfaLoading] = useState(false);
-  const [setupMfaError, setSetupMfaError] = useState<string | null>(null);
+  // Account Profile — Individual Authentication Email State
+  const [emailStatus, setEmailStatus] = useState<any>(null);
+  const [emailStatusLoading, setEmailStatusLoading] = useState(false);
+
+  // Account Profile — Protected Authenticator (TOTP) Enrollment State
+  const [totpPasswordInput, setTotpPasswordInput] = useState('');
+  const [totpPendingEnroll, setTotpPendingEnroll] = useState<{
+    enrollmentId: string;
+    secret: string;
+    provisioningUri: string;
+    qrDataUrl: string;
+    issuer: string;
+  } | null>(null);
+  const [totpConfirmCode, setTotpConfirmCode] = useState('');
+  const [totpBusy, setTotpBusy] = useState(false);
+  const [totpMsg, setTotpMsg] = useState<string | null>(null);
+  const [totpErr, setTotpErr] = useState<string | null>(null);
+  const [totpScannerOpen, setTotpScannerOpen] = useState(false);
+
+  // Account Profile & Recovery Menu — Protected Recovery Codes Regeneration + 24h TTL + Admin Notification State
+  const [regenPasswordInput, setRegenPasswordInput] = useState('');
+  const [regenBusy, setRegenBusy] = useState(false);
+  const [regenCodes, setRegenCodes] = useState<string[] | null>(null);
+  const [regenExpiresAt, setRegenExpiresAt] = useState<string | null>(
+    currentSession?.user?.recoveryCodesExpiresAt || null
+  );
+  const [recoverySecondsLeft, setRecoverySecondsLeft] = useState<number | null>(null);
+  const [regenErr, setRegenErr] = useState<string | null>(null);
+  const [regenCopied, setRegenCopied] = useState(false);
+  const [notifyAdminReason, setNotifyAdminReason] = useState('');
+  const [notifyAdminBusy, setNotifyAdminBusy] = useState(false);
+  const [notifyAdminResult, setNotifyAdminResult] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const loadAccountEmailStatus = React.useCallback(async () => {
+    if (!currentSession?.token) return;
+    setEmailStatusLoading(true);
+    try {
+      const res = await fetch('/api/auth/email/status', {
+        headers: getAuthRequestHeaders({ Authorization: `Bearer ${currentSession.token}` })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success) {
+          setEmailStatus(data);
+          if (data.recoveryCodesExpiresAt !== undefined) {
+            setRegenExpiresAt(data.recoveryCodesExpiresAt);
+          }
+        }
+      }
+    } catch {
+      // ignore transient error
+    } finally {
+      setEmailStatusLoading(false);
+    }
+  }, [currentSession?.token]);
+
+  React.useEffect(() => {
+    if (!isOpen) return;
+    if (initialTab) {
+      if ((initialTab === 'account' || initialTab === 'recovery') && !currentSession) {
+        setActiveTab('login');
+      } else {
+        setActiveTab(initialTab);
+      }
+    }
+  }, [isOpen, initialTab, currentSession]);
+
+  React.useEffect(() => {
+    if (isOpen && currentSession && (activeTab === 'account' || activeTab === 'recovery')) {
+      loadAccountEmailStatus();
+    }
+  }, [isOpen, currentSession, activeTab, loadAccountEmailStatus]);
+
+  React.useEffect(() => {
+    if (!isOpen || !currentSession || typeof window === 'undefined') return;
+    const handler = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (
+        detail?.type === 'EMAIL_GOVERNANCE_UPDATED' ||
+        detail?.type === 'RECOVERY_CODES_UPDATED' ||
+        detail?.type === 'TOTP_STATUS_UPDATED'
+      ) {
+        loadAccountEmailStatus();
+      }
+    };
+    window.addEventListener('secops-realtime-update', handler);
+    return () => window.removeEventListener('secops-realtime-update', handler);
+  }, [isOpen, currentSession, loadAccountEmailStatus]);
+
+  React.useEffect(() => {
+    if (!regenExpiresAt) {
+      setRecoverySecondsLeft(null);
+      return;
+    }
+    const updateCountdown = () => {
+      const expiryMs = new Date(regenExpiresAt).getTime();
+      if (!Number.isFinite(expiryMs)) {
+        setRecoverySecondsLeft(null);
+        return;
+      }
+      setRecoverySecondsLeft(Math.max(0, Math.floor((expiryMs - Date.now()) / 1000)));
+    };
+    updateCountdown();
+    const timer = setInterval(updateCountdown, 1000);
+    return () => clearInterval(timer);
+  }, [regenExpiresAt]);
+
+  const formatHmsCountdown = (totalSecs: number) => {
+    const hrs = Math.floor(totalSecs / 3600);
+    const mins = Math.floor((totalSecs % 3600) / 60);
+    const secs = totalSecs % 60;
+    return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  };
+
+  const handleRegenerateRecoveryCodes = async () => {
+    if (!currentSession?.token) return;
+    setRegenBusy(true);
+    setRegenErr(null);
+    try {
+      const res = await fetch('/api/auth/mfa/recovery/regenerate', {
+        method: 'POST',
+        headers: getAuthRequestHeaders({
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${currentSession.token}`
+        }),
+        body: JSON.stringify({ currentPassword: regenPasswordInput })
+      });
+      const d = await res.json();
+      if (res.ok && d.success && Array.isArray(d.recoveryCodes)) {
+        setRegenCodes(d.recoveryCodes);
+        setRegenExpiresAt(d.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString());
+        setRegenPasswordInput('');
+        await loadAccountEmailStatus();
+      } else {
+        setRegenErr(d.error || 'Could not refresh recovery codes.');
+      }
+    } catch (err: any) {
+      setRegenErr(err?.message || 'Network exception.');
+    } finally {
+      setRegenBusy(false);
+    }
+  };
+
+  const handleNotifyAdminRecovery = async () => {
+    if (!currentSession?.token) return;
+    setNotifyAdminBusy(true);
+    setNotifyAdminResult(null);
+    try {
+      const hdrs: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${currentSession.token}`
+      };
+      const gTok = getGmailAccessToken();
+      if (gTok) hdrs['X-Gmail-Access-Token'] = gTok;
+
+      const res = await fetch('/api/auth/mfa/recovery/notify-admin', {
+        method: 'POST',
+        headers: getAuthRequestHeaders(hdrs),
+        body: JSON.stringify({ reason: notifyAdminReason.trim() || undefined })
+      });
+      const d = await res.json();
+      if (res.ok && d.success && d.deliveryStatus === 'SENT') {
+        setNotifyAdminResult({
+          ok: true,
+          text: `SENT to ${d.adminEmailMasked || 'saidineshreddyp255@gmail.com'} via ${d.provider || 'email'} (Message ID: ${d.providerMessageId || 'recorded'}). Plaintext codes were NOT emailed.`
+        });
+        setNotifyAdminReason('');
+      } else {
+        setNotifyAdminResult({
+          ok: false,
+          text: d.error || d.deliveryError || 'Unable to deliver admin recovery status alert.'
+        });
+      }
+    } catch (err: any) {
+      setNotifyAdminResult({
+        ok: false,
+        text: err?.message || 'Network error dispatching admin notification.'
+      });
+    } finally {
+      setNotifyAdminBusy(false);
+    }
+  };
 
   // Live validation calculations
   const loginUsernameRules = useMemo(() => validateUsernameRules(usernameInput), [usernameInput]);
@@ -139,10 +342,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             role: data.role || 'Developer',
             base_risk_score: data.userRisk ?? 20
           },
-          phoneMasked: data.phoneMasked || '+1 (555) •••-4829',
-          emailMasked: data.emailMasked,
+          phoneMasked: data.phoneMasked,
+          emailMasked: data.emailMasked ?? undefined,
+          emailMfaAvailable: Boolean(data.emailMfaAvailable),
+          emailMfaUnavailableReason: data.emailMfaUnavailableReason,
+          totpAvailable: Boolean(data.totpAvailable),
+          totpEnrolled: Boolean(data.totpEnrolled ?? data.totpAvailable),
+          adminSecretConfigured: data.adminSecretConfigured,
+          providerStatus: data.providerStatus,
           methods: data.methods || ['backup_code', 'authenticator'],
-          preferredMethod: data.preferredMethod || (data.enrollmentRequired ? 'backup_code' : undefined),
+          preferredMethod: data.preferredMethod || (data.emailMfaAvailable ? 'email_otp' : data.enrollmentRequired ? 'backup_code' : 'authenticator'),
           recoveryCodesRemaining: data.recoveryCodesRemaining,
           enrollmentRequired: Boolean(data.enrollmentRequired),
           attemptsLeft: data.attemptsLeft ?? 5,
@@ -257,10 +466,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             role: data.role || 'Developer',
             base_risk_score: data.userRisk ?? 20
           },
-          phoneMasked: data.phoneMasked || '+1 (555) •••-4829',
-          emailMasked: data.emailMasked,
+          phoneMasked: data.phoneMasked,
+          emailMasked: data.emailMasked ?? undefined,
+          emailMfaAvailable: Boolean(data.emailMfaAvailable),
+          emailMfaUnavailableReason: data.emailMfaUnavailableReason,
+          totpAvailable: Boolean(data.totpAvailable),
+          totpEnrolled: Boolean(data.totpEnrolled ?? data.totpAvailable),
+          adminSecretConfigured: data.adminSecretConfigured,
+          providerStatus: data.providerStatus,
           methods: data.methods || ['backup_code', 'authenticator'],
-          preferredMethod: data.preferredMethod || (data.enrollmentRequired ? 'backup_code' : undefined),
+          preferredMethod: data.preferredMethod || (data.emailMfaAvailable ? 'email_otp' : data.enrollmentRequired ? 'backup_code' : 'authenticator'),
           recoveryCodesRemaining: data.recoveryCodesRemaining,
           enrollmentRequired: Boolean(data.enrollmentRequired),
           attemptsLeft: data.attemptsLeft ?? 5,
@@ -324,21 +539,32 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       return;
     }
 
+    const emailCheck = normalizeAndValidateAuthEmailClient(regEmail);
+    if (!emailCheck.valid) {
+      setErrorMsg(emailCheck.error || 'Please provide a valid Authentication Email.');
+      return;
+    }
+
     setLoading(true);
     setErrorMsg(null);
     setSuccessMsg(null);
 
     try {
       const cleanName = regUsername.trim();
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      const transientToken = getGmailAccessToken();
+      if (transientToken) headers['X-Gmail-Access-Token'] = transientToken;
+
       const res = await fetch('/api/register', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           username: cleanName,
           password: regPassword,
           role: regRole,
           base_risk_score: Number(regRisk),
           department: regDept,
+          authEmail: emailCheck.normalized,
           requestJustification: regJustification
         })
       });
@@ -349,6 +575,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         setLoading(false);
         return;
       }
+
+      setRegEmailAssocStatus(data.emailAssociation || null);
 
       // Check if registration was queued for Admin Approval (Default Zero-Trust rule)
       if (data.pendingApproval || data.status === 'PENDING_APPROVAL') {
@@ -361,7 +589,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           department: regDept,
           createdAt: new Date().toISOString()
         });
-        setSuccessMsg(`Identity [${cleanName}] submitted to database. Save your laptop recovery codes (or Authenticator QR) while awaiting SecOps Admin validation.`);
+        setSuccessMsg(`Identity [${cleanName}] submitted to database. Save your one-time recovery codes offline while awaiting SecOps Admin validation.`);
         setLoading(false);
         return;
       }
@@ -535,25 +763,48 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           isLight ? 'border-slate-200 bg-slate-50/70' : 'border-slate-800 bg-slate-950'
         }`}>
           {currentSession && (
-            <button
-              type="button"
-              onClick={() => {
-                setActiveTab('account');
-                setPendingApprovalUser(null);
-              }}
-              className={`px-3.5 py-2 text-xs font-semibold rounded-t-xl transition-all flex items-center gap-2 border-b-2 whitespace-nowrap cursor-pointer ${
-                activeTab === 'account'
-                  ? isLight
-                    ? 'border-blue-600 text-blue-700 bg-white font-bold'
-                    : 'border-blue-500 text-blue-400 bg-slate-900/90 font-bold'
-                  : isLight
-                  ? 'border-transparent text-slate-600 hover:text-slate-900'
-                  : 'border-transparent text-slate-400 hover:text-white'
-              }`}
-            >
-              <UserIcon className={`w-3.5 h-3.5 ${isLight ? 'text-blue-600' : 'text-blue-400'}`} />
-              Account Profile
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveTab('account');
+                  setPendingApprovalUser(null);
+                }}
+                className={`px-3.5 py-2 text-xs font-semibold rounded-t-xl transition-all flex items-center gap-2 border-b-2 whitespace-nowrap cursor-pointer ${
+                  activeTab === 'account'
+                    ? isLight
+                      ? 'border-blue-600 text-blue-700 bg-white font-bold'
+                      : 'border-blue-500 text-blue-400 bg-slate-900/90 font-bold'
+                    : isLight
+                    ? 'border-transparent text-slate-600 hover:text-slate-900'
+                    : 'border-transparent text-slate-400 hover:text-white'
+                }`}
+              >
+                <UserIcon className={`w-3.5 h-3.5 ${isLight ? 'text-blue-600' : 'text-blue-400'}`} />
+                Account Profile
+              </button>
+
+              <button
+                type="button"
+                data-testid="authmodal-tab-recovery"
+                onClick={() => {
+                  setActiveTab('recovery');
+                  setPendingApprovalUser(null);
+                }}
+                className={`px-3.5 py-2 text-xs font-semibold rounded-t-xl transition-all flex items-center gap-2 border-b-2 whitespace-nowrap cursor-pointer ${
+                  activeTab === 'recovery'
+                    ? isLight
+                      ? 'border-amber-600 text-amber-800 bg-white font-bold'
+                      : 'border-amber-500 text-amber-300 bg-slate-900/90 font-bold'
+                    : isLight
+                    ? 'border-transparent text-slate-600 hover:text-slate-900'
+                    : 'border-transparent text-slate-400 hover:text-white'
+                }`}
+              >
+                <LifeBuoy className={`w-3.5 h-3.5 ${isLight ? 'text-amber-600' : 'text-amber-400'}`} />
+                Recovery Codes (7 · 24h)
+              </button>
+            </>
           )}
 
           <button
@@ -740,11 +991,27 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </div>
               </div>
 
+              {regEmailAssocStatus?.requested && (
+                <div className={`p-3 border rounded-xl text-xs ${
+                  regEmailAssocStatus.verificationEmailSent
+                    ? isLight
+                      ? 'bg-blue-50 border-blue-200 text-blue-900'
+                      : 'bg-blue-950/35 border-blue-500/35 text-blue-200'
+                    : isLight
+                    ? 'bg-amber-50 border-amber-200 text-amber-900'
+                    : 'bg-amber-950/35 border-amber-500/35 text-amber-200'
+                }`}>
+                  {regEmailAssocStatus.verificationEmailSent
+                    ? 'Email ownership verification link dispatched. Email MFA activates only after you click the verification link AND a SecOps Administrator approves the association.'
+                    : `Email association logged (${regEmailAssocStatus.deliveryError || 'pending email delivery'}). Both ownership verification and Admin approval are required before Email MFA activates.`}
+                </div>
+              )}
+
               {registeredEnrollment && (
                 <MfaEnrollmentPanel
                   enrollment={registeredEnrollment}
-                  title="Save Your Laptop Recovery Codes (Or Pair Authenticator) While Waiting"
-                  subtitle="Download or copy your 8 single-use recovery codes for laptop-only authentication without a phone, or optionally scan the QR code in an Authenticator app."
+                  title="Protected Single-Use Recovery Codes Issued (Save Offline)"
+                  subtitle="Recovery codes are hashed on the server, work once, and are never emailed or shown again."
                 />
               )}
 
@@ -985,76 +1252,533 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     </button>
                   </form>
 
-                  {/* Authenticator App Pairing / Re-Key Panel */}
+                  {/* Individual Authentication Email, Admin Direct Email & Mandatory Monthly Permission Card */}
+                  <PersonalEmailMfaCard
+                    currentSession={currentSession}
+                    emailStatus={emailStatus}
+                    emailStatusLoading={emailStatusLoading}
+                    onRefreshStatus={loadAccountEmailStatus}
+                  />
+
+                  {/* Protected RFC 6238 Authenticator App Enrollment & Removal */}
                   <div className={`p-4 border rounded-xl space-y-3 ${
                     isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-900 border-slate-800'
                   }`}>
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
                         <h3 className={`text-xs font-bold uppercase tracking-wider flex items-center gap-2 ${
                           isLight ? 'text-slate-900' : 'text-white'
                         }`}>
                           <QrCode className={`w-4 h-4 ${isLight ? 'text-blue-600' : 'text-blue-400'}`} />
-                          Authenticator App Pairing (RFC 6238 TOTP)
+                          Authenticator App (RFC 6238 TOTP — Independent Optional Factor)
                         </h3>
-                        <p className={`text-[11px] mt-1 ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
-                          Generate a fresh TOTP secret, scannable QR code, and 8 recovery codes to pair or switch Google Authenticator / Microsoft Authenticator.
+                        <p className={`text-[11px] mt-0.5 ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
+                          Status: <strong>{emailStatus?.totpEnrolled ? 'ENROLLED & ACTIVE' : 'Not enrolled'}</strong>. QR &amp; secrets are displayed ONLY during active password-authenticated setup and are never emailed.
                         </p>
                       </div>
+                    </div>
+
+                    {totpErr && (
+                      <div className={`p-2.5 rounded border text-xs ${isLight ? 'bg-rose-50 border-rose-200 text-rose-800' : 'bg-rose-950/60 border-rose-500/50 text-rose-300'}`}>
+                        {totpErr}
+                      </div>
+                    )}
+                    {totpMsg && (
+                      <div className={`p-2.5 rounded border text-xs ${isLight ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-emerald-950/60 border-emerald-500/50 text-emerald-300'}`}>
+                        {totpMsg}
+                      </div>
+                    )}
+
+                    {!totpPendingEnroll && (
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input
+                          type="password"
+                          value={totpPasswordInput}
+                          onChange={(e) => setTotpPasswordInput(e.target.value)}
+                          placeholder="Enter current password to pair / remove..."
+                          className={`flex-1 px-3 py-2 border rounded-lg text-xs font-mono ${
+                            isLight ? 'bg-white border-slate-300 text-slate-900' : 'bg-slate-950 border-slate-800 text-white'
+                          }`}
+                        />
+                        <button
+                          type="button"
+                          disabled={totpBusy || !totpPasswordInput}
+                          onClick={async () => {
+                            setTotpBusy(true);
+                            setTotpErr(null);
+                            setTotpMsg(null);
+                            try {
+                              const res = await fetch('/api/auth/mfa/totp/enroll-start', {
+                                method: 'POST',
+                                headers: getAuthRequestHeaders({
+                                  'Content-Type': 'application/json',
+                                  Authorization: `Bearer ${currentSession.token}`
+                                }),
+                                body: JSON.stringify({ currentPassword: totpPasswordInput })
+                              });
+                              const d = await res.json();
+                              if (res.ok && d.success && d.enrollmentId && d.provisioningUri) {
+                                setTotpPendingEnroll({
+                                  enrollmentId: d.enrollmentId,
+                                  secret: d.secret,
+                                  provisioningUri: d.provisioningUri,
+                                  issuer: d.issuer || 'ServerlessSecOps'
+                                });
+                                setTotpPasswordInput('');
+                              } else {
+                                setTotpErr(d.error || 'Could not start Authenticator enrollment.');
+                              }
+                            } catch (err: any) {
+                              setTotpErr(err?.message || 'Network exception.');
+                            } finally {
+                              setTotpBusy(false);
+                            }
+                          }}
+                          className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                        >
+                          <Smartphone className="w-3.5 h-3.5" />
+                          <span>{totpBusy ? 'Preparing...' : emailStatus?.totpEnrolled ? 'Re-Enroll Authenticator' : 'Enroll Authenticator'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTotpErr(null);
+                            setTotpMsg(null);
+                            setTotpScannerOpen((prev) => !prev);
+                          }}
+                          className={`px-3 py-2 rounded-lg border text-xs font-bold flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                            isLight
+                              ? 'bg-white hover:bg-slate-100 border-slate-300 text-slate-800'
+                              : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-200'
+                          }`}
+                        >
+                          <Camera className="w-3.5 h-3.5 text-blue-500" />
+                          <span>{totpScannerOpen ? 'Close QR Scanner' : 'Scan QR Key'}</span>
+                        </button>
+
+                        {emailStatus?.totpEnrolled && (
+                          <button
+                            type="button"
+                            disabled={totpBusy || !totpPasswordInput}
+                            onClick={async () => {
+                              setTotpBusy(true);
+                              setTotpErr(null);
+                              setTotpMsg(null);
+                              try {
+                                const res = await fetch('/api/auth/mfa/totp/remove', {
+                                  method: 'POST',
+                                  headers: getAuthRequestHeaders({
+                                    'Content-Type': 'application/json',
+                                    Authorization: `Bearer ${currentSession.token}`
+                                  }),
+                                  body: JSON.stringify({ currentPassword: totpPasswordInput })
+                                });
+                                const d = await res.json();
+                                if (res.ok && d.success) {
+                                  setTotpPasswordInput('');
+                                  setTotpMsg('Authenticator TOTP factor removed.');
+                                  await loadAccountEmailStatus();
+                                } else {
+                                  setTotpErr(d.error || 'Could not remove Authenticator factor.');
+                                }
+                              } catch (err: any) {
+                                setTotpErr(err?.message || 'Network exception.');
+                              } finally {
+                                setTotpBusy(false);
+                              }
+                            }}
+                            className={`px-3 py-2 rounded-lg border text-xs font-bold flex items-center justify-center gap-1 disabled:opacity-50 cursor-pointer ${
+                              isLight ? 'bg-rose-50 hover:bg-rose-100 border-rose-300 text-rose-700' : 'bg-rose-950/60 hover:bg-rose-900 border-rose-800 text-rose-300'
+                            }`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Remove</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    <AuthenticatorQrComponent
+                      pendingEnroll={totpPendingEnroll}
+                      accountName={currentSession.user.username}
+                      isAuthenticated={Boolean(currentSession)}
+                      confirmCode={totpConfirmCode}
+                      busy={totpBusy}
+                      onConfirmCodeChange={setTotpConfirmCode}
+                      initialScannerOpen={totpScannerOpen}
+                      onScannerClose={() => setTotpScannerOpen(false)}
+                      onConfirmEnroll={async () => {
+                        if (!totpPendingEnroll) return;
+                        setTotpBusy(true);
+                        setTotpErr(null);
+                        try {
+                          const res = await fetch('/api/auth/mfa/totp/confirm', {
+                            method: 'POST',
+                            headers: getAuthRequestHeaders({
+                              'Content-Type': 'application/json',
+                              Authorization: `Bearer ${currentSession.token}`
+                            }),
+                            body: JSON.stringify({
+                              enrollmentId: totpPendingEnroll.enrollmentId,
+                              code: totpConfirmCode
+                            })
+                          });
+                          const d = await res.json();
+                          if (res.ok && d.success) {
+                            setTotpPendingEnroll(null);
+                            setTotpConfirmCode('');
+                            setTotpScannerOpen(false);
+                            setTotpMsg('Authenticator TOTP confirmed and activated!');
+                            await loadAccountEmailStatus();
+                          } else {
+                            setTotpErr(d.error || 'Invalid 6-digit confirmation code.');
+                          }
+                        } catch (err: any) {
+                          setTotpErr(err?.message || 'Network exception.');
+                        } finally {
+                          setTotpBusy(false);
+                        }
+                      }}
+                      onCancelEnroll={() => {
+                        setTotpPendingEnroll(null);
+                        setTotpConfirmCode('');
+                      }}
+                      onImportScannedSecret={async ({ secret, currentPassword, code }) => {
+                        setTotpBusy(true);
+                        setTotpErr(null);
+                        setTotpMsg(null);
+                        try {
+                          const res = await fetch('/api/auth/mfa/totp/import', {
+                            method: 'POST',
+                            headers: getAuthRequestHeaders({
+                              'Content-Type': 'application/json',
+                              Authorization: `Bearer ${currentSession.token}`
+                            }),
+                            body: JSON.stringify({ secret, currentPassword, code })
+                          });
+                          const d = await res.json();
+                          if (res.ok && d.success) {
+                            setTotpPendingEnroll(null);
+                            setTotpConfirmCode('');
+                            setTotpScannerOpen(false);
+                            setTotpMsg('Scanned Authenticator TOTP key imported and activated!');
+                            await loadAccountEmailStatus();
+                            return true;
+                          } else {
+                            setTotpErr(d.error || 'Failed to import scanned Authenticator secret.');
+                            return false;
+                          }
+                        } catch (err: any) {
+                          setTotpErr(err?.message || 'Network exception during TOTP import.');
+                          return false;
+                        } finally {
+                          setTotpBusy(false);
+                        }
+                      }}
+                    />
+                  </div>
+
+                  {/* Single-Use Recovery Codes Regeneration Card */}
+                  <div className={`p-4 border rounded-xl space-y-3 ${
+                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-900 border-slate-800'
+                  }`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className={`text-xs font-bold uppercase tracking-wider flex items-center gap-2 ${
+                        isLight ? 'text-slate-900' : 'text-white'
+                      }`}>
+                        <LifeBuoy className={`w-4 h-4 ${isLight ? 'text-amber-600' : 'text-amber-400'}`} />
+                        Refresh Single-Use Recovery Codes (7 · 24h Expiry)
+                      </h3>
                       <button
                         type="button"
-                        disabled={setupMfaLoading}
-                        onClick={async () => {
-                          setSetupMfaLoading(true);
-                          setSetupMfaError(null);
-                          try {
-                            const res = await fetch('/api/v1/auth/mfa/setup', {
-                              method: 'POST',
-                              headers: getAuthRequestHeaders({
-                                'Content-Type': 'application/json',
-                                Authorization: `Bearer ${currentSession.token}`
-                              })
-                            });
-                            const data = await res.json();
-                            if (res.ok && data.success && data.secret && data.provisioningUri) {
-                              setAccountMfaSetup({
-                                username: currentSession.user.username,
-                                secret: data.secret,
-                                provisioningUri: data.provisioningUri,
-                                backupCodes: data.backupCodes || [],
-                                issuer: data.issuer || 'ServerlessSecOps'
-                              });
-                            } else {
-                              setSetupMfaError(data.error || 'Failed to generate authenticator pairing key.');
-                            }
-                          } catch (err: any) {
-                            setSetupMfaError(err?.message || 'Network exception while generating pairing key.');
-                          } finally {
-                            setSetupMfaLoading(false);
-                          }
-                        }}
-                        className="px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold text-xs flex items-center gap-1.5 shrink-0 cursor-pointer"
+                        onClick={() => setActiveTab('recovery')}
+                        className={`text-[11px] font-mono px-2.5 py-1 rounded border cursor-pointer ${
+                          isLight ? 'bg-amber-50 border-amber-300 text-amber-800' : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                        }`}
                       >
-                        <Smartphone className="w-3.5 h-3.5" />
-                        <span>{setupMfaLoading ? 'Generating Key...' : accountMfaSetup ? 'Re-Key Authenticator' : 'Pair / Re-Key Authenticator App'}</span>
+                        Open Recovery Menu &amp; Admin Alert →
+                      </button>
+                    </div>
+                    <p className={`text-[11px] ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
+                      Requires password reauthentication. Replaces existing unused hashes with 7 fresh CSPRNG single-use codes valid for 24 hours, shown once below (never emailed).
+                    </p>
+                    {regenErr && (
+                      <div className={`p-2 rounded border text-xs ${isLight ? 'bg-rose-50 border-rose-200 text-rose-800' : 'bg-rose-950/60 border-rose-500/50 text-rose-300'}`}>
+                        {regenErr}
+                      </div>
+                    )}
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="password"
+                        value={regenPasswordInput}
+                        onChange={(e) => setRegenPasswordInput(e.target.value)}
+                        placeholder="Enter current password to refresh 7 codes..."
+                        className={`flex-1 px-3 py-2 border rounded-lg text-xs font-mono ${
+                          isLight ? 'bg-white border-slate-300 text-slate-900' : 'bg-slate-950 border-slate-800 text-white'
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        disabled={regenBusy || !regenPasswordInput}
+                        onClick={handleRegenerateRecoveryCodes}
+                        className="px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-bold text-xs whitespace-nowrap cursor-pointer"
+                      >
+                        {regenBusy ? 'Refreshing...' : 'Refresh 7 Codes (24h)'}
                       </button>
                     </div>
 
-                    {setupMfaError && (
-                      <div className={`p-2.5 rounded border text-xs ${
-                        isLight ? 'bg-rose-50 border-rose-200 text-rose-800' : 'bg-rose-950/60 border-rose-500/50 text-rose-300'
+                    {regenCodes && (
+                      <div className={`p-3 rounded-xl border space-y-2.5 ${isLight ? 'bg-white border-amber-200' : 'bg-slate-950 border-amber-500/35'}`}>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-bold text-amber-600 dark:text-amber-400">
+                            One-Time Display · {regenCodes.length} Codes · Valid 24h (Never Emailed):
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await navigator.clipboard?.writeText(regenCodes.join('\n')).catch(() => {});
+                                setRegenCopied(true);
+                                setTimeout(() => setRegenCopied(false), 2000);
+                              }}
+                              className={`px-2.5 py-1 rounded border text-[11px] font-semibold flex items-center gap-1 cursor-pointer ${
+                                isLight ? 'bg-slate-50 border-slate-300 text-slate-800' : 'bg-slate-900 border-slate-700 text-slate-200'
+                              }`}
+                            >
+                              {regenCopied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                              <span>{regenCopied ? 'Copied' : 'Copy'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const blob = new Blob([regenCodes.join('\n')], { type: 'text/plain;charset=utf-8' });
+                                const url = URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.download = `recovery-codes-${currentSession.user.username}.txt`;
+                                document.body.appendChild(a);
+                                a.click();
+                                document.body.removeChild(a);
+                                URL.revokeObjectURL(url);
+                              }}
+                              className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>Download .txt</span>
+                            </button>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          {regenCodes.map((c) => (
+                            <div key={c} className={`px-2 py-1.5 rounded border font-mono text-center text-xs font-bold ${isLight ? 'bg-slate-50 border-slate-200 text-slate-900' : 'bg-slate-900 border-slate-800 text-amber-300'}`}>
+                              {c}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 0B: DEDICATED RECOVERY CODES MENU (7 CODES · 24H EXPIRY · ADMIN ALERT) */}
+              {activeTab === 'recovery' && currentSession && (
+                <div className="space-y-4" data-testid="recovery-codes-menu-panel">
+                  <div className={`p-4 border rounded-xl space-y-3 ${
+                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-900 border-slate-800'
+                  }`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h3 className={`text-xs font-bold uppercase tracking-wider flex items-center gap-2 ${
+                        isLight ? 'text-slate-900' : 'text-white'
                       }`}>
-                        {setupMfaError}
+                        <LifeBuoy className={`w-4 h-4 ${isLight ? 'text-amber-600' : 'text-amber-400'}`} />
+                        Single-Use Recovery Codes Status (24-Hour TTL Policy)
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={loadAccountEmailStatus}
+                        disabled={emailStatusLoading}
+                        className={`text-[11px] font-mono px-2.5 py-1 rounded border cursor-pointer ${
+                          isLight ? 'bg-white border-slate-300 text-slate-700' : 'bg-slate-950 border-slate-700 text-slate-300'
+                        }`}
+                      >
+                        {emailStatusLoading ? 'Syncing...' : 'Sync Status'}
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                      <div className={`p-3 rounded-lg border ${isLight ? 'bg-white border-slate-200' : 'bg-slate-950 border-slate-800'}`}>
+                        <div className={`text-[10px] uppercase ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>Remaining Unused Codes</div>
+                        <div className={`text-lg font-bold tabular-nums mt-0.5 ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                          {emailStatus?.recoveryCodesRemaining ?? currentSession.user.mfa_backup_codes_remaining ?? 0}
+                        </div>
+                      </div>
+
+                      <div className={`p-3 rounded-lg border sm:col-span-2 ${isLight ? 'bg-white border-slate-200' : 'bg-slate-950 border-slate-800'}`}>
+                        <div className={`text-[10px] uppercase flex items-center gap-1.5 ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+                          <Clock className="w-3 h-3 text-amber-500" />
+                          <span>24-Hour Expiration Countdown</span>
+                        </div>
+                        <div
+                          data-testid="recovery-24h-countdown"
+                          className={`text-sm font-bold font-mono tabular-nums mt-1 ${
+                            recoverySecondsLeft === 0
+                              ? 'text-rose-500'
+                              : recoverySecondsLeft !== null
+                              ? isLight ? 'text-amber-700' : 'text-amber-300'
+                              : isLight ? 'text-slate-600' : 'text-slate-400'
+                          }`}
+                        >
+                          {regenExpiresAt
+                            ? recoverySecondsLeft === 0
+                              ? 'EXPIRED — Refresh 7 Codes Required'
+                              : `${formatHmsCountdown(recoverySecondsLeft ?? 86400)} remaining (Expires ${new Date(regenExpiresAt).toLocaleString()})`
+                            : 'Initial Enrollment Codes — Refresh below to issue 7 codes with 24h TTL'}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Password-Authenticated 7-Code Refresh Section */}
+                  <div className={`p-4 border rounded-xl space-y-3 ${
+                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-900 border-slate-800'
+                  }`}>
+                    <h4 className={`text-xs font-bold uppercase tracking-wider flex items-center gap-2 ${
+                      isLight ? 'text-slate-900' : 'text-white'
+                    }`}>
+                      <RefreshCw className={`w-4 h-4 ${isLight ? 'text-amber-600' : 'text-amber-400'}`} />
+                      Refresh 7 Single-Use Recovery Codes (24h Validity)
+                    </h4>
+                    <p className={`text-[11px] ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
+                      Reauthenticate with your current password to invalidate old recovery codes and display 7 fresh CSPRNG codes valid for 24 hours. Plaintext codes are only hashed in D1 and never emailed.
+                    </p>
+                    {regenErr && (
+                      <div className={`p-2.5 rounded border text-xs ${isLight ? 'bg-rose-50 border-rose-200 text-rose-800' : 'bg-rose-950/60 border-rose-500/50 text-rose-300'}`}>
+                        {regenErr}
+                      </div>
+                    )}
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="password"
+                        value={regenPasswordInput}
+                        onChange={(e) => setRegenPasswordInput(e.target.value)}
+                        placeholder="Enter current password to refresh 7 codes..."
+                        className={`flex-1 px-3 py-2 border rounded-lg text-xs font-mono ${
+                          isLight ? 'bg-white border-slate-300 text-slate-900' : 'bg-slate-950 border-slate-800 text-white'
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        data-testid="refresh-7-recovery-codes-btn"
+                        disabled={regenBusy || !regenPasswordInput}
+                        onClick={handleRegenerateRecoveryCodes}
+                        className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-bold text-xs whitespace-nowrap cursor-pointer"
+                      >
+                        {regenBusy ? 'Generating 7 Codes...' : 'Generate 7 Recovery Codes (24h)'}
+                      </button>
+                    </div>
+
+                    {regenCodes && (
+                      <div className={`p-3.5 rounded-xl border space-y-2.5 ${isLight ? 'bg-white border-amber-200' : 'bg-slate-950 border-amber-500/35'}`}>
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="font-bold text-amber-600 dark:text-amber-400">
+                            7 Fresh Recovery Codes Issued (24h TTL · Save Offline):
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await navigator.clipboard?.writeText(regenCodes.join('\n')).catch(() => {});
+                                setRegenCopied(true);
+                                setTimeout(() => setRegenCopied(false), 2000);
+                              }}
+                              className={`px-2.5 py-1 rounded border text-[11px] font-semibold flex items-center gap-1 cursor-pointer ${
+                                isLight ? 'bg-slate-50 border-slate-300 text-slate-800' : 'bg-slate-900 border-slate-700 text-slate-200'
+                              }`}
+                            >
+                              {regenCopied ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                              <span>{regenCopied ? 'Copied' : 'Copy All'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const blob = new Blob([regenCodes.join('\n')], { type: 'text/plain;charset=utf-8' });
+                                const url = URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.download = `recovery-codes-7-${currentSession.user.username}.txt`;
+                                document.body.appendChild(a);
+                                a.click();
+                                document.body.removeChild(a);
+                                URL.revokeObjectURL(url);
+                              }}
+                              className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                            >
+                              <Download className="w-3 h-3" />
+                              <span>Download .txt</span>
+                            </button>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          {regenCodes.map((c) => (
+                            <div key={c} className={`px-2 py-1.5 rounded border font-mono text-center text-xs font-bold ${isLight ? 'bg-slate-50 border-slate-200 text-slate-900' : 'bg-slate-900 border-slate-800 text-amber-300'}`}>
+                              {c}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Send Non-Secret Recovery Status Alert to Designated Admin Email */}
+                  <div className={`p-4 border rounded-xl space-y-3 ${
+                    isLight ? 'bg-slate-50 border-slate-200' : 'bg-slate-900 border-slate-800'
+                  }`}>
+                    <h4 className={`text-xs font-bold uppercase tracking-wider flex items-center gap-2 ${
+                      isLight ? 'text-slate-900' : 'text-white'
+                    }`}>
+                      <BellRing className={`w-4 h-4 ${isLight ? 'text-blue-600' : 'text-blue-400'}`} />
+                      Notify SecOps Administrator (saidineshreddyp255@gmail.com)
+                    </h4>
+                    <p className={`text-[11px] ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
+                      Sends a non-secret recovery status &amp; 24-hour expiration notification exclusively to <strong>saidineshreddyp255@gmail.com</strong> for audit governance. Plaintext recovery codes are never transmitted.
+                    </p>
+
+                    {notifyAdminResult && (
+                      <div
+                        data-testid="notify-admin-result"
+                        className={`p-2.5 rounded-lg border text-xs ${
+                          notifyAdminResult.ok
+                            ? isLight ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300'
+                            : isLight ? 'bg-rose-50 border-rose-200 text-rose-800' : 'bg-rose-950/50 border-rose-500/40 text-rose-300'
+                        }`}
+                      >
+                        {notifyAdminResult.text}
                       </div>
                     )}
 
-                    {accountMfaSetup && (
-                      <MfaEnrollmentPanel
-                        enrollment={accountMfaSetup}
-                        title={`Authenticator Key for ${currentSession.user.username}`}
-                        subtitle="Scan this QR code in your Authenticator app right away and store the recovery codes safely. Your previous key has been replaced."
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={notifyAdminReason}
+                        onChange={(e) => setNotifyAdminReason(e.target.value)}
+                        placeholder="Optional governance note (e.g. rotated 7 backup codes)..."
+                        className={`flex-1 px-3 py-2 border rounded-lg text-xs font-mono ${
+                          isLight ? 'bg-white border-slate-300 text-slate-900' : 'bg-slate-950 border-slate-800 text-white'
+                        }`}
                       />
-                    )}
+                      <button
+                        type="button"
+                        data-testid="notify-admin-recovery-btn"
+                        disabled={notifyAdminBusy}
+                        onClick={handleNotifyAdminRecovery}
+                        className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold text-xs flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        <span>{notifyAdminBusy ? 'Sending Alert...' : 'Notify Admin (saidineshreddyp255@gmail.com)'}</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}
@@ -1362,6 +2086,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                         }`}
                       />
                     </div>
+                  </div>
+
+                  <div>
+                    <label className={`block text-xs font-semibold mb-1.5 uppercase tracking-wider ${
+                      isLight ? 'text-slate-700' : 'text-slate-300'
+                    }`}>
+                      Authentication Email (Optional)
+                    </label>
+                    <input
+                      type="email"
+                      value={regEmail}
+                      onChange={(e) => setRegEmail(e.target.value)}
+                      placeholder="you@domain.com — optional (requires ownership verification + Admin approval)"
+                      className={`w-full p-2.5 border text-xs rounded-xl focus:outline-none focus:border-blue-500 font-mono ${
+                        isLight ? 'bg-slate-50 border-slate-300 text-slate-900' : 'bg-slate-900 border-slate-800 text-white'
+                      }`}
+                    />
                   </div>
 
                   <div className="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3">

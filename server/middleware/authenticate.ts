@@ -4,6 +4,8 @@ import { userRepository } from '../repositories/user.repository.ts';
 import { sessionRepository } from '../repositories/session.repository.ts';
 import { policyRepository } from '../repositories/policy.repository.ts';
 import { auditRepository } from '../repositories/audit.repository.ts';
+import { db } from '../db.ts';
+import { AdminSessionManager } from '../../src/durableObjects/AdminSessionDO.ts';
 import type { UserRecord, SessionRecord, JwtClaims } from '../types/index.ts';
 
 declare global {
@@ -12,6 +14,7 @@ declare global {
       user?: UserRecord;
       session?: SessionRecord;
       tokenClaims?: JwtClaims;
+      adminSessionId?: string;
     }
   }
 }
@@ -136,6 +139,7 @@ export async function authenticateMiddleware(req: Request, res: Response, next: 
       type: 'https://serverless-securityverification.ai.studio/errors/AUTH_TOKEN_REVOKED',
       title: 'Session Revoked',
       status: 401,
+      revoked: true,
       detail: 'The presented token has been revoked by an administrator.',
       instance: req.originalUrl,
       errorCode: 'AUTH_TOKEN_REVOKED',
@@ -178,6 +182,73 @@ export async function authenticateMiddleware(req: Request, res: Response, next: 
       errorCode: 'AUTH_SESSION_MISMATCH',
       traceId: req.traceId
     });
+  }
+
+  // 2B. Persistent Global Revocation Epoch Verification (fail-closed on mismatch)
+  const latestEpoch = sessionRepository.getCurrentGlobalEpoch();
+  const sessionEpoch = Number(session.revocation_epoch ?? 1);
+  if (sessionEpoch !== latestEpoch) {
+    const latencyMs = Number((performance.now() - timerStart).toFixed(3));
+    res.setHeader('X-Verification-Latency-MS', latencyMs.toString());
+
+    auditRepository.record({
+      username,
+      requested_function: req.originalUrl,
+      calculated_risk: 100,
+      status: 'BLOCKED',
+      reason: `[ADMIN_SESSION_EPOCH_INVALIDATED] Session epoch #${sessionEpoch} invalidated by authoritative global epoch #${latestEpoch}.`,
+      verification_latency_ms: latencyMs,
+      event_type: 'SESSION_REVOKED'
+    });
+
+    return res.status(401).json({
+      type: 'https://serverless-securityverification.ai.studio/errors/ADMIN_SESSION_EPOCH_INVALIDATED',
+      title: 'Session Epoch Invalidated',
+      status: 401,
+      revoked: true,
+      detail: `Session invalidated by Global Panic Revocation Epoch #${latestEpoch}. Re-authentication required.`,
+      instance: req.originalUrl,
+      errorCode: 'ADMIN_SESSION_EPOCH_INVALIDATED',
+      currentEpoch: latestEpoch,
+      traceId: req.traceId
+    });
+  }
+
+  // 2C. Optional bound AdminSessionDO verification when X-Admin-Session-ID is present
+  const presentedAdminSessionId = req.header('X-Admin-Session-ID')?.trim();
+  if (presentedAdminSessionId) {
+    const doCheck = await AdminSessionManager.verifyAndTouchSession({
+      db: db as any,
+      sessionId: presentedAdminSessionId,
+      ipAddress: req.ip || req.socket.remoteAddress
+    });
+    if (!doCheck.valid) {
+      const latencyMs = Number((performance.now() - timerStart).toFixed(3));
+      res.setHeader('X-Verification-Latency-MS', latencyMs.toString());
+
+      auditRepository.record({
+        username,
+        requested_function: req.originalUrl,
+        calculated_risk: 100,
+        status: 'BLOCKED',
+        reason: `[${doCheck.errorCode || 'ADMIN_SESSION_REVOKED'}] Bound AdminSessionDO [${presentedAdminSessionId}] failed verification: ${doCheck.error}`,
+        verification_latency_ms: latencyMs,
+        event_type: 'SESSION_REVOKED'
+      });
+
+      return res.status(401).json({
+        type: 'https://serverless-securityverification.ai.studio/errors/ADMIN_SESSION_REVOKED',
+        title: 'Admin Session Revoked',
+        status: 401,
+        revoked: true,
+        detail: doCheck.error || 'Admin durable session has been revoked or expired.',
+        instance: req.originalUrl,
+        errorCode: doCheck.errorCode || 'ADMIN_SESSION_REVOKED',
+        currentEpoch: doCheck.currentEpoch,
+        traceId: req.traceId
+      });
+    }
+    req.adminSessionId = presentedAdminSessionId;
   }
 
   // 3. User Identity Lookup in Database
