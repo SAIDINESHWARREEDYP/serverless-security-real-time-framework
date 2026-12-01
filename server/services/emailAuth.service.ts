@@ -1372,6 +1372,56 @@ export class EmailAuthService {
     return txOut;
   }
 
+  public async notifyEmailReviewDecision(params: {
+    request: any;
+    action: 'APPROVE' | 'REJECT';
+    adminUsername: string;
+    reason?: string;
+    transientGmailAccessToken?: string;
+  }): Promise<{
+    sent: boolean;
+    provider?: string;
+    providerMessageId?: string;
+    error?: string;
+  }> {
+    const recipient = typeof params.request?.requested_email === 'string' ? params.request.requested_email.trim().toLowerCase() : '';
+    if (!recipient) return { sent: false, error: 'Missing recipient email on reviewed request.' };
+    const isApprove = params.action === 'APPROVE';
+    const subject = isApprove
+      ? `[Zero-Trust Security] Authentication Email Approved (${params.request.username})`
+      : `[Zero-Trust Security] Authentication Email Request Rejected (${params.request.username})`;
+    const textBody = [
+      'Zero-Trust Serverless Security Verification Framework',
+      '====================================================',
+      '',
+      `Account: ${params.request.username}`,
+      `Email Address: ${recipient}`,
+      `Decision: ${isApprove ? 'APPROVED' : 'REJECTED'} by SecOps Administrator (${params.adminUsername})`,
+      ...(params.reason ? [`Reason: ${params.reason}`] : []),
+      '',
+      isApprove
+        ? 'Your personal Email MFA permission has been activated for a 21-day governance window. Single-use 6-digit login codes will be dispatched exclusively to this inbox when requested.'
+        : 'Your previous authentication factors remain unchanged. Contact your SecOps Administrator if you need assistance.'
+    ].join('\r\n');
+
+    const res = await sendServerEmail({
+      to: recipient,
+      subject,
+      textBody,
+      purpose: 'APPROVAL_NOTIFICATION',
+      userId: params.request.user_id || null,
+      username: params.request.username || 'user',
+      idempotencyKey: `rev_${params.request.id}_${params.action.toLowerCase()}`,
+      transientGmailAccessToken: params.transientGmailAccessToken
+    });
+    return {
+      sent: res.success,
+      provider: res.provider,
+      providerMessageId: res.providerMessageId,
+      error: res.error
+    };
+  }
+
   public requestMonthlyEmailRenewal(params: {
     userId: string;
     reason?: string;
@@ -1575,6 +1625,7 @@ export class EmailAuthService {
     cooldownSeconds?: number;
     retryAfterSeconds?: number;
     idempotentReplay?: boolean;
+    deliveryLifecycleState?: string;
   }> {
     const cid = (params.mfaChallengeId || '').trim();
     if (!cid) {
@@ -1807,7 +1858,8 @@ export class EmailAuthService {
         providerErrorCode: emailRes.providerErrorCode,
         retryAfterSeconds: emailRes.retryAfterSeconds,
         maskedEmail: maskEmailAddress(targetEmail),
-        error: emailRes.error || 'Email provider failed to send verification code.'
+        error: emailRes.error || 'Email provider failed to send verification code.',
+        deliveryLifecycleState: emailRes.deliveryLifecycleState
       };
     }
 
@@ -1833,7 +1885,8 @@ export class EmailAuthService {
       providerMessageId: emailRes.providerMessageId,
       maskedEmail: maskEmailAddress(targetEmail),
       expiresInSeconds: Math.max(1, Math.floor((expiresAtMs - Date.now()) / 1000)),
-      cooldownSeconds: Math.floor(EMAIL_OTP_COOLDOWN_MS / 1000)
+      cooldownSeconds: Math.floor(EMAIL_OTP_COOLDOWN_MS / 1000),
+      deliveryLifecycleState: emailRes.deliveryLifecycleState
     };
   }
 
@@ -1882,6 +1935,18 @@ export class EmailAuthService {
       };
     }
 
+    const attempts = Number(row.attempts || 0);
+    const maxAttempts = Number(row.max_attempts || 5);
+    if (attempts >= maxAttempts) {
+      db.prepare('UPDATE email_mfa_challenges SET consumed = 1, consumed_at = ? WHERE id = ?')
+        .bind(new Date().toISOString(), row.id)
+        .run();
+      return {
+        valid: false,
+        error: 'Email verification code locked due to maximum failed attempts. Request a new code.'
+      };
+    }
+
     if (new Date(row.expires_at).getTime() <= Date.now()) {
       db.prepare('UPDATE email_mfa_challenges SET consumed = 1, consumed_at = ? WHERE id = ?')
         .bind(new Date().toISOString(), row.id)
@@ -1894,12 +1959,22 @@ export class EmailAuthService {
 
     const candidateHash = sha256Hex(`${row.otp_salt}:${params.cleanCode}`);
     if (!timingSafeHexEquals(candidateHash, String(row.otp_hash))) {
-      db.prepare('UPDATE email_mfa_challenges SET attempts = attempts + 1 WHERE id = ?')
-        .bind(row.id)
+      const nextAttempts = attempts + 1;
+      const exhausted = nextAttempts >= maxAttempts;
+      db.prepare(
+        `UPDATE email_mfa_challenges
+         SET attempts = attempts + 1,
+             consumed = CASE WHEN attempts + 1 >= COALESCE(max_attempts, 5) THEN 1 ELSE consumed END,
+             consumed_at = CASE WHEN attempts + 1 >= COALESCE(max_attempts, 5) THEN ? ELSE consumed_at END
+         WHERE id = ?`
+      )
+        .bind(new Date().toISOString(), row.id)
         .run();
       return {
         valid: false,
-        error: 'Invalid Email verification code.'
+        error: exhausted
+          ? 'Email verification code locked after maximum failed attempts. Request a new code.'
+          : 'Invalid Email verification code.'
       };
     }
 

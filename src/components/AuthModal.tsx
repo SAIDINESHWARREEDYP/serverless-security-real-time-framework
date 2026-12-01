@@ -37,6 +37,7 @@ import { MfaEnrollmentPanel, MfaEnrollmentPayload } from './MfaEnrollmentPanel.t
 import { AuthenticatorQrComponent } from './AuthenticatorQrComponent.tsx';
 import { PersonalEmailMfaCard } from './PersonalEmailMfaCard.tsx';
 import { getGmailAccessToken, normalizeAndValidateAuthEmailClient } from '../utils/gmailMfaDelivery.ts';
+import { parseApiJsonSafe } from '../utils/safeApiJson.ts';
 import { useTheme } from '../context/ThemeContext.tsx';
 
 export type AuthModalTab = 'account' | 'login' | 'register' | 'principals' | 'token' | 'recovery';
@@ -173,13 +174,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       const res = await fetch('/api/auth/email/status', {
         headers: getAuthRequestHeaders({ Authorization: `Bearer ${currentSession.token}` })
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success) {
-          setEmailStatus(data);
-          if (data.recoveryCodesExpiresAt !== undefined) {
-            setRegenExpiresAt(data.recoveryCodesExpiresAt);
-          }
+      const parsed = await parseApiJsonSafe(res);
+      if (parsed.ok && parsed.data?.success) {
+        setEmailStatus(parsed.data);
+        if (parsed.data.recoveryCodesExpiresAt !== undefined) {
+          setRegenExpiresAt(parsed.data.recoveryCodesExpiresAt);
         }
       }
     } catch {
@@ -260,14 +259,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         }),
         body: JSON.stringify({ currentPassword: regenPasswordInput })
       });
-      const d = await res.json();
-      if (res.ok && d.success && Array.isArray(d.recoveryCodes)) {
+      const parsed = await parseApiJsonSafe(res);
+      const d = parsed.data || {};
+      if (parsed.ok && d.success && Array.isArray(d.recoveryCodes)) {
         setRegenCodes(d.recoveryCodes);
         setRegenExpiresAt(d.expiresAt || new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString());
         setRegenPasswordInput('');
         await loadAccountEmailStatus();
       } else {
-        setRegenErr(d.error || 'Could not refresh recovery codes.');
+        setRegenErr(d.error || parsed.error || 'Could not refresh recovery codes.');
       }
     } catch (err: any) {
       setRegenErr(err?.message || 'Network exception.');
@@ -293,8 +293,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         headers: getAuthRequestHeaders(hdrs),
         body: JSON.stringify({ reason: notifyAdminReason.trim() || undefined })
       });
-      const d = await res.json();
-      if (res.ok && d.success && d.deliveryStatus === 'SENT') {
+      const parsed = await parseApiJsonSafe(res);
+      const d = parsed.data || {};
+      if (parsed.ok && d.success && d.deliveryStatus === 'SENT') {
         setNotifyAdminResult({
           ok: true,
           text: `SENT to ${d.adminEmailMasked || 'saidineshreddyp255@gmail.com'} via ${d.provider || 'email'} (Message ID: ${d.providerMessageId || 'recorded'}). Plaintext codes were NOT emailed.`
@@ -303,7 +304,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       } else {
         setNotifyAdminResult({
           ok: false,
-          text: d.error || d.deliveryError || 'Unable to deliver admin recovery status alert.'
+          text: d.error || d.deliveryError || parsed.error || 'Unable to deliver admin recovery status alert.'
         });
       }
     } catch (err: any) {
@@ -327,8 +328,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: approvedUsername, password: cachedPassword })
       });
-      const data = await res.json();
-      if (res.ok && data.success && data.mfaRequired && data.mfaSessionId) {
+      const parsed = await parseApiJsonSafe(res);
+      const data = parsed.data || {};
+      if (parsed.ok && data.success && data.mfaRequired && data.mfaSessionId) {
         setPendingApprovalUser(null);
         setRegisteredEnrollment(null);
         setErrorMsg(null);
@@ -376,8 +378,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     const timer = setInterval(async () => {
       try {
         const res = await fetch(`/api/auth/status?username=${encodeURIComponent(pendingApprovalUser.username)}`);
-        if (!res.ok || cancelled) return;
-        const data = await res.json();
+        const parsed = await parseApiJsonSafe(res);
+        if (!parsed.ok || cancelled || !parsed.data) return;
+        const data = parsed.data;
         if (data.found && (data.approved || data.status === 'APPROVED') && !cancelled) {
           clearInterval(timer);
           const approvedUsername = pendingApprovalUser.username;
@@ -431,7 +434,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: cleanUsername, password })
       });
-      const data = await res.json();
+      const parsed = await parseApiJsonSafe(res);
+      const data = parsed.data || {};
 
       // Check if account requires Admin Approval
       if (res.status === 403 && (data.pendingApproval || data.status === 'PENDING_APPROVAL')) {
@@ -448,8 +452,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         return;
       }
 
-      if (!res.ok || !data.success) {
-        setErrorMsg(data.error || 'Authentication Failed. Please verify your credentials.');
+      if (!parsed.ok || !data.success) {
+        setErrorMsg(data.error || parsed.error || 'Authentication Failed. Please verify your credentials.');
         setLoading(false);
         return;
       }
@@ -568,10 +572,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           requestJustification: regJustification
         })
       });
-      const data = await res.json();
+      const parsed = await parseApiJsonSafe(res);
+      const data = parsed.data || {};
 
-      if (!res.ok || !data.success) {
-        setErrorMsg(data.error || 'Failed to complete registration.');
+      if (!parsed.ok || !data.success) {
+        setErrorMsg(data.error || parsed.error || 'Failed to complete registration.');
         setLoading(false);
         return;
       }
@@ -632,8 +637,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setApprovalFeedback(null);
     try {
       const res = await fetch(`/api/auth/status?username=${encodeURIComponent(username)}`);
-      const data = await res.json();
-      if (res.ok && data.found) {
+      const parsed = await parseApiJsonSafe(res);
+      const data = parsed.data || {};
+      if (parsed.ok && data.found) {
         if (data.approved || data.status === 'APPROVED') {
           setApprovalFeedback(`Clearance Granted! Identity [${username}] has been approved by Administrator.`);
           const cachedPass = pendingPasswordRef.current;
@@ -676,12 +682,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           approvedBy: currentSession?.user.username || 'secops_admin'
         })
       });
-      const data = await res.json();
-      if (res.ok && data.success) {
+      const parsed = await parseApiJsonSafe(res);
+      const data = parsed.data || {};
+      if (parsed.ok && data.success) {
         setApprovalFeedback(`Administrator Approval Granted! Access cleared for ${username}.`);
         handlePollApprovalStatus(username);
       } else {
-        setApprovalFeedback(data.error || 'Failed to approve user.');
+        setApprovalFeedback(data.error || parsed.error || 'Failed to approve user.');
       }
     } catch (err: any) {
       setApprovalFeedback('Failed to execute admin approval.');
@@ -1161,14 +1168,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                         },
                         body: JSON.stringify({ oldPassword, newPassword })
                       });
-                      const data = await res.json();
-                      if (res.ok && data.success) {
+                      const parsed = await parseApiJsonSafe(res);
+                      const data = parsed.data || {};
+                      if (parsed.ok && data.success) {
                         setPwChangeSuccess('Password successfully updated! Existing sessions invalidated.');
                         setOldPassword('');
                         setNewPassword('');
                         setConfirmPassword('');
                       } else {
-                        setPwChangeError(data.detail || data.error || 'Failed to update password.');
+                        setPwChangeError(data.detail || data.error || parsed.error || 'Failed to update password.');
                       }
                     } catch (err: any) {
                       setPwChangeError(err?.message || 'Network exception.');
@@ -1316,8 +1324,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                                 }),
                                 body: JSON.stringify({ currentPassword: totpPasswordInput })
                               });
-                              const d = await res.json();
-                              if (res.ok && d.success && d.enrollmentId && d.provisioningUri) {
+                              const parsed = await parseApiJsonSafe(res);
+                              const d = parsed.data || {};
+                              if (parsed.ok && d.success && d.enrollmentId && d.provisioningUri) {
                                 setTotpPendingEnroll({
                                   enrollmentId: d.enrollmentId,
                                   secret: d.secret,
@@ -1326,7 +1335,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                                 });
                                 setTotpPasswordInput('');
                               } else {
-                                setTotpErr(d.error || 'Could not start Authenticator enrollment.');
+                                setTotpErr(d.error || parsed.error || 'Could not start Authenticator enrollment.');
                               }
                             } catch (err: any) {
                               setTotpErr(err?.message || 'Network exception.');
@@ -1374,13 +1383,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                                   }),
                                   body: JSON.stringify({ currentPassword: totpPasswordInput })
                                 });
-                                const d = await res.json();
-                                if (res.ok && d.success) {
+                                const parsed = await parseApiJsonSafe(res);
+                                const d = parsed.data || {};
+                                if (parsed.ok && d.success) {
                                   setTotpPasswordInput('');
                                   setTotpMsg('Authenticator TOTP factor removed.');
                                   await loadAccountEmailStatus();
                                 } else {
-                                  setTotpErr(d.error || 'Could not remove Authenticator factor.');
+                                  setTotpErr(d.error || parsed.error || 'Could not remove Authenticator factor.');
                                 }
                               } catch (err: any) {
                                 setTotpErr(err?.message || 'Network exception.');
@@ -1424,15 +1434,16 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                               code: totpConfirmCode
                             })
                           });
-                          const d = await res.json();
-                          if (res.ok && d.success) {
+                          const parsed = await parseApiJsonSafe(res);
+                          const d = parsed.data || {};
+                          if (parsed.ok && d.success) {
                             setTotpPendingEnroll(null);
                             setTotpConfirmCode('');
                             setTotpScannerOpen(false);
                             setTotpMsg('Authenticator TOTP confirmed and activated!');
                             await loadAccountEmailStatus();
                           } else {
-                            setTotpErr(d.error || 'Invalid 6-digit confirmation code.');
+                            setTotpErr(d.error || parsed.error || 'Invalid 6-digit confirmation code.');
                           }
                         } catch (err: any) {
                           setTotpErr(err?.message || 'Network exception.');
@@ -1457,8 +1468,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                             }),
                             body: JSON.stringify({ secret, currentPassword, code })
                           });
-                          const d = await res.json();
-                          if (res.ok && d.success) {
+                          const parsed = await parseApiJsonSafe(res);
+                          const d = parsed.data || {};
+                          if (parsed.ok && d.success) {
                             setTotpPendingEnroll(null);
                             setTotpConfirmCode('');
                             setTotpScannerOpen(false);
@@ -1466,7 +1478,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                             await loadAccountEmailStatus();
                             return true;
                           } else {
-                            setTotpErr(d.error || 'Failed to import scanned Authenticator secret.');
+                            setTotpErr(d.error || parsed.error || 'Failed to import scanned Authenticator secret.');
                             return false;
                           }
                         } catch (err: any) {

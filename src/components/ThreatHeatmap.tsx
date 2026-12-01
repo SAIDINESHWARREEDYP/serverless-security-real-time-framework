@@ -27,6 +27,7 @@ import {
 } from '../types.ts';
 import { useTheme } from '../context/ThemeContext.tsx';
 import { getAuthRequestHeaders } from '../utils/authTokenStore.ts';
+import { formatReconnectCountdownLabel } from '../hooks/useRealtimeMonitor.ts';
 
 function isGovernanceAdmin(role?: string): boolean {
   const normalized = (role || '').trim();
@@ -816,9 +817,17 @@ export const ThreatHeatmap: React.FC<ThreatHeatmapProps> = ({
     }
   };
 
+  const countdownLabel = formatReconnectCountdownLabel(
+    realtimeTelemetry?.reconnectionIn ?? realtimeTelemetry?.nextRetryInSeconds,
+    realtimeTelemetry?.reconnectAttempts
+  );
   const sseLabel =
     realtimeTelemetry?.connectionStatus === 'LIVE_STREAMING'
       ? 'SSE Stream Live'
+      : countdownLabel
+      ? realtimeTelemetry?.connectionStatus === 'POLLING_FALLBACK'
+        ? `Adaptive Poll Fallback · ${countdownLabel}`
+        : countdownLabel
       : realtimeTelemetry?.connectionStatus === 'POLLING_FALLBACK'
       ? 'Adaptive Poll Fallback'
       : 'SSE Syncing';
@@ -861,6 +870,7 @@ export const ThreatHeatmap: React.FC<ThreatHeatmapProps> = ({
                 <>
                   <span className="text-slate-400 text-xs" aria-hidden="true">·</span>
                   <span
+                    data-testid="heatmap-realtime-status"
                     className={`inline-flex items-center gap-1.5 text-xs font-mono tabular-nums ${
                       realtimeTelemetry.connectionStatus === 'LIVE_STREAMING'
                         ? 'text-emerald-600 dark:text-emerald-400'
@@ -869,6 +879,20 @@ export const ThreatHeatmap: React.FC<ThreatHeatmapProps> = ({
                   >
                     <Radio className="w-3.5 h-3.5" />
                     {sseLabel} ({realtimeTelemetry.streamEventsCount})
+                    {realtimeTelemetry.connectionStatus !== 'LIVE_STREAMING' && realtimeTelemetry.reconnectNow && (
+                      <button
+                        type="button"
+                        data-testid="btn-heatmap-reconnect-now"
+                        onClick={realtimeTelemetry.reconnectNow}
+                        className={`ml-1 px-1.5 py-0.5 rounded border text-[10px] font-semibold cursor-pointer ${
+                          isLight
+                            ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300'
+                            : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border-amber-500/40'
+                        }`}
+                      >
+                        Retry
+                      </button>
+                    )}
                   </span>
                 </>
               )}

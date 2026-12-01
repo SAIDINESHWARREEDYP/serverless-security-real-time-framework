@@ -25,6 +25,28 @@ import {
   createAdminWorkerClient,
   validateAdminWorkerPath
 } from './services/adminWorkerClient.ts';
+import {
+  ADMIN_DESIGNATED_GMAIL_SENDER,
+  GMAIL_CALLBACK_PATH,
+  GMAIL_OAUTH_SCOPES,
+  GMAIL_SEND_SCOPE,
+  RECOMMENDED_GMAIL_REDIRECT_URIS,
+  GmailConnectionState,
+  GmailCryptoError,
+  GmailDeliveryLifecycleState,
+  GmailEncryptionKeyRing,
+  buildGmailCallbackUrl,
+  decryptGmailSecret,
+  encryptGmailSecret,
+  formatConnectionStateLabel,
+  generateCryptoUrlToken,
+  getConfiguredGmailRedirectUri,
+  isValidGoogleOAuthClientId,
+  renderGmailOAuthPopupHtml,
+  resolveGmailEncryptionKeyRing,
+  rotateEncryptedGmailSecret,
+  sanitizeTrustedAppOrigin
+} from './utils/gmailOAuthCrypto.ts';
 
 export { AdminSessionDO };
 
@@ -48,6 +70,12 @@ export interface Env {
   GMAIL_CLIENT_SECRET?: string;
   GMAIL_REFRESH_TOKEN?: string;
   GMAIL_SENDER_EMAIL?: string;
+  GOOGLE_OAUTH_REDIRECT_URI?: string;
+  GMAIL_REDIRECT_URI?: string;
+  GMAIL_TOKEN_ENCRYPTION_KEY?: string;
+  GMAIL_TOKEN_ENCRYPTION_KEY_ID?: string;
+  GMAIL_TOKEN_ENCRYPTION_PREVIOUS_KEYS?: string;
+  APP_URL?: string;
   CF_ACCESS_TEAM_DOMAIN?: string;
   CF_ACCESS_AUD?: string;
   CF_ACCESS_JWKS_JSON?: string;
@@ -383,6 +411,53 @@ export default {
           verificationMode: 'FAIL_CLOSED_ZERO_TRUST'
         }, 503, origin, latencyMs, env);
       }
+    }
+
+    // 2b. Real-Time SSE Stream (/api/v1/realtime/stream & /api/realtime/stream)
+    if ((path === '/api/v1/realtime/stream' || path === '/api/realtime/stream') && method === 'GET') {
+      const sinceId = Math.max(0, Number(url.searchParams.get('sinceId') || 0) || 0);
+      let latestAuditId = sinceId;
+      let activeIncidents = 0;
+      let totalAuditRecords = 0;
+      if (env.DB) {
+        try {
+          const cntRes: any = await env.DB.prepare('SELECT COUNT(*) as c, MAX(id) as maxId FROM audit_events').first();
+          totalAuditRecords = Number(cntRes?.c || 0);
+          latestAuditId = Math.max(sinceId, Number(cntRes?.maxId || 0));
+          const incRes: any = await env.DB.prepare("SELECT COUNT(*) as c FROM incidents WHERE status != 'RESOLVED'").first();
+          activeIncidents = Number(incRes?.c || 0);
+        } catch {
+          // non-fatal
+        }
+      }
+      const seq = latestAuditId || 1;
+      const connectedPayload = JSON.stringify({
+        type: 'CONNECTED',
+        serverTime: new Date().toISOString(),
+        connectionMode: 'SERVER_SENT_EVENTS',
+        activeIncidents,
+        totalAuditRecords,
+        latestAuditId
+      });
+      const enc = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(enc.encode(`retry: 3000\nid: ${seq}\ndata: ${connectedPayload}\n\n`));
+          controller.close();
+        }
+      });
+      const corsHeaders: Record<string, string> = {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        'Connection': 'keep-alive',
+        'X-Accel-Buffering': 'no'
+      };
+      const allowedOri = resolveAllowedOrigin(origin, env);
+      if (allowedOri) {
+        corsHeaders['Access-Control-Allow-Origin'] = allowedOri;
+        corsHeaders['Vary'] = 'Origin';
+      }
+      return new Response(stream, { status: 200, headers: corsHeaders });
     }
 
     // 3. D1 Latency Metrics
@@ -826,7 +901,7 @@ export default {
             totpAvailable: hasTotpEnrolled,
             totpEnrolled: hasTotpEnrolled,
             ...(isSecOpsAdminSecretEligible ? { adminSecretConfigured } : {}),
-            providerStatus: getEmailProviderStatusWeb(env),
+            providerStatus: await getLiveEmailProviderStatusWeb(env, env.DB, resolveWorkerPublicOriginWeb(request, url, env)),
             methods,
             preferredMethod,
             recoveryCodesRemaining,
@@ -1045,27 +1120,44 @@ export default {
 
             if (!emailRow) {
               emailOtpError = 'No active Email verification code found. Click "OK — Confirm & Send Code" first.';
-            } else if (new Date(emailRow.expires_at).getTime() <= Date.now()) {
-              await env.DB.prepare('UPDATE email_mfa_challenges SET consumed = 1, consumed_at = ? WHERE id = ?')
-                .bind(new Date().toISOString(), emailRow.id).run();
-              emailOtpError = 'Email verification code has expired. Request a new code.';
             } else {
-              const candHash = await sha256Hex(`${emailRow.otp_salt}:${clean}`);
-              if (!timingSafeEqualStr(candHash.toLowerCase(), String(emailRow.otp_hash).toLowerCase())) {
-                await env.DB.prepare('UPDATE email_mfa_challenges SET attempts = attempts + 1 WHERE id = ?')
-                  .bind(emailRow.id).run();
-                emailOtpError = 'Invalid Email verification code.';
+              const attempts = Number(emailRow.attempts || 0);
+              const maxAttempts = Number(emailRow.max_attempts || 5);
+              if (attempts >= maxAttempts) {
+                await env.DB.prepare('UPDATE email_mfa_challenges SET consumed = 1, consumed_at = ? WHERE id = ?')
+                  .bind(new Date().toISOString(), emailRow.id).run();
+                emailOtpError = 'Email verification code locked due to maximum failed attempts. Request a new code.';
+              } else if (new Date(emailRow.expires_at).getTime() <= Date.now()) {
+                await env.DB.prepare('UPDATE email_mfa_challenges SET consumed = 1, consumed_at = ? WHERE id = ?')
+                  .bind(new Date().toISOString(), emailRow.id).run();
+                emailOtpError = 'Email verification code has expired. Request a new code.';
               } else {
-                const casEmail: any = await env.DB.prepare(
-                  'UPDATE email_mfa_challenges SET consumed = 1, consumed_at = ? WHERE id = ? AND consumed = 0'
-                ).bind(new Date().toISOString(), emailRow.id).run();
-                const emailChanges = casEmail?.meta?.changes ?? casEmail?.changes ?? 0;
-                if (emailChanges === 0) {
-                  emailOtpError = 'Email verification code has already been consumed.';
+                const candHash = await sha256Hex(`${emailRow.otp_salt}:${clean}`);
+                if (!timingSafeEqualStr(candHash.toLowerCase(), String(emailRow.otp_hash).toLowerCase())) {
+                  const exhausted = attempts + 1 >= maxAttempts;
+                  await env.DB.prepare(
+                    `UPDATE email_mfa_challenges
+                     SET attempts = attempts + 1,
+                         consumed = CASE WHEN attempts + 1 >= COALESCE(max_attempts, 5) THEN 1 ELSE consumed END,
+                         consumed_at = CASE WHEN attempts + 1 >= COALESCE(max_attempts, 5) THEN ? ELSE consumed_at END
+                     WHERE id = ?`
+                  )
+                    .bind(new Date().toISOString(), emailRow.id).run();
+                  emailOtpError = exhausted
+                    ? 'Email verification code locked after maximum failed attempts. Request a new code.'
+                    : 'Invalid Email verification code.';
                 } else {
-                  isCodeValid = true;
-                  verifiedMethod = 'email_otp';
-                  matchedEmailOtpId = emailRow.id;
+                  const casEmail: any = await env.DB.prepare(
+                    'UPDATE email_mfa_challenges SET consumed = 1, consumed_at = ? WHERE id = ? AND consumed = 0'
+                  ).bind(new Date().toISOString(), emailRow.id).run();
+                  const emailChanges = casEmail?.meta?.changes ?? casEmail?.changes ?? 0;
+                  if (emailChanges === 0) {
+                    emailOtpError = 'Email verification code has already been consumed.';
+                  } else {
+                    isCodeValid = true;
+                    verifiedMethod = 'email_otp';
+                    matchedEmailOtpId = emailRow.id;
+                  }
                 }
               }
             }
@@ -1730,6 +1822,7 @@ export default {
             providerErrorCode: emailRes.providerErrorCode,
             ...(emailRes.retryAfterSeconds ? { retryAfterSeconds: emailRes.retryAfterSeconds } : {}),
             maskedEmail: maskEmailStrictWeb(targetEmail),
+            deliveryLifecycleState: emailRes.deliveryLifecycleState,
             error: emailRes.error || 'Email provider failed to send verification code.'
           }, emailRes.status, origin, undefined, env);
         }
@@ -1758,6 +1851,7 @@ export default {
           maskedEmail: maskEmailStrictWeb(targetEmail),
           expiresInSeconds: Math.max(1, Math.floor((expiresAtMs - Date.now()) / 1000)),
           cooldownSeconds: 30,
+          deliveryLifecycleState: emailRes.deliveryLifecycleState,
           message: `Single-use 6-digit verification code accepted for delivery to ${maskEmailStrictWeb(targetEmail)}.`
         }, 200, origin, undefined, env);
       } catch (err: any) {
@@ -1766,7 +1860,10 @@ export default {
     }
 
     if (path === '/api/auth/email/provider-status' || path === '/api/v1/auth/email/provider-status') {
-      return jsonResponse({ success: true, providerStatus: await getLiveEmailProviderStatusWeb(env) }, 200, origin, undefined, env);
+      return jsonResponse({
+        success: true,
+        providerStatus: await getLiveEmailProviderStatusWeb(env, env.DB, resolveWorkerPublicOriginWeb(request, url, env))
+      }, 200, origin, undefined, env);
     }
 
     if (path === '/api/auth/email/verify-ownership' || path === '/api/v1/auth/email/verify-ownership') {
@@ -2004,7 +2101,7 @@ export default {
               expiresAt: latestReq.expires_at
             }
           : null,
-        providerStatus: await getLiveEmailProviderStatusWeb(env)
+        providerStatus: await getLiveEmailProviderStatusWeb(env, env.DB, resolveWorkerPublicOriginWeb(request, url, env))
       }, 200, origin, undefined, env);
     }
 
@@ -2454,6 +2551,7 @@ export default {
         const gmailMessageId = typeof body.gmailMessageId === 'string' ? body.gmailMessageId.trim() : '';
         const errorDetail = typeof body.errorDetail === 'string' ? body.errorDetail.trim().slice(0, 180) : '';
 
+        const maskedRecipient = maskEmailStrictWeb(recipientEmail);
         await logSecurityEvent(
           env.DB,
           targetUsername,
@@ -2461,8 +2559,8 @@ export default {
           isSent ? 5 : 25,
           isSent ? 'ALLOWED' : 'BLOCKED',
           isSent
-            ? `[MFA GMAIL SENT] Verification & recovery access dispatched via Gmail to ${recipientEmail} (mode=${deliveryMode}${gmailMessageId ? `, msgId=${gmailMessageId}` : ''}).`
-            : `[MFA GMAIL FAILED] Failed to dispatch verification email to ${recipientEmail} (${errorDetail || 'delivery error'}).`,
+            ? `[MFA GMAIL SENT] Verification & recovery access dispatched via Gmail to ${maskedRecipient} (mode=${deliveryMode}${gmailMessageId ? `, msgId=${gmailMessageId}` : ''}).`
+            : `[MFA GMAIL FAILED] Failed to dispatch verification email to ${maskedRecipient} (${errorDetail || 'delivery error'}).`,
           0.7,
           isSent ? 'MFA_GMAIL_DISPATCHED' : 'MFA_GMAIL_DISPATCH_FAILED',
           jwtSecret,
@@ -3268,7 +3366,7 @@ export default {
                 )
               }
             : null,
-          providerStatus: await getLiveEmailProviderStatusWeb(env)
+          providerStatus: await getLiveEmailProviderStatusWeb(env, env.DB, resolveWorkerPublicOriginWeb(request, url, env))
         }, 200, origin, undefined, env);
       }
 
@@ -3402,7 +3500,7 @@ export default {
                 updatedAt: refreshedCfg.updated_at
               }
             : null,
-          providerStatus: await getLiveEmailProviderStatusWeb(env)
+          providerStatus: await getLiveEmailProviderStatusWeb(env, env.DB, resolveWorkerPublicOriginWeb(request, url, env))
         }, emailRes.success ? 200 : emailRes.status, origin, undefined, env);
       }
     }
@@ -3471,7 +3569,7 @@ export default {
       }
 
       const transientToken = request.headers.get('X-Gmail-Access-Token')?.trim() || undefined;
-      const liveStatus = await getLiveEmailProviderStatusWeb(env);
+      const liveStatus = await getLiveEmailProviderStatusWeb(env, env.DB, resolveWorkerPublicOriginWeb(request, url, env));
       if (!liveStatus.configured && !transientToken) {
         return jsonResponse({
           success: false,
@@ -3544,7 +3642,7 @@ export default {
           success: false,
           error: emailRes.error,
           verificationEmailSent: false,
-          providerStatus: await getLiveEmailProviderStatusWeb(env)
+          providerStatus: await getLiveEmailProviderStatusWeb(env, env.DB, resolveWorkerPublicOriginWeb(request, url, env))
         }, emailRes.status, origin, undefined, env);
       }
 
@@ -3590,9 +3688,122 @@ export default {
               emailMfaActive: Boolean(refreshedCfg.ownership_verified)
             }
           : null,
-        providerStatus: await getLiveEmailProviderStatusWeb(env),
+        providerStatus: await getLiveEmailProviderStatusWeb(env, env.DB, resolveWorkerPublicOriginWeb(request, url, env)),
         message: `Single-use 10-minute verification link dispatched to ${targetEmail}.`
       }, 200, origin, undefined, env);
+    }
+
+    // 12b-OAuth. Server-Side Gmail OAuth Sender Lifecycle Routes (Admin-only connect/status/disconnect + Google Callback)
+    if (path === '/api/system/email-config/gmail/status' && method === 'GET') {
+      const auth = await authenticateAdminWorker(request, env, jwtSecret, origin);
+      if ('response' in auth) return auth.response;
+      if (!env.DB) return jsonResponse({ success: false, error: 'Database binding unavailable (fail-closed).' }, 503, origin, undefined, env);
+      const appOrigin = resolveWorkerPublicOriginWeb(request, url, env);
+      const gmailSender = await getGmailSenderStatusWeb(env, env.DB, appOrigin);
+      const providerStatus = await getLiveEmailProviderStatusWeb(env, env.DB, appOrigin);
+      return jsonResponse({ success: true, gmailSender, providerStatus }, 200, origin, undefined, env);
+    }
+
+    if (path === '/api/system/email-config/gmail/connect' && method === 'POST') {
+      const auth = await authenticateAdminWorker(request, env, jwtSecret, origin);
+      if ('response' in auth) return auth.response;
+      if (String(auth.caller.username || '').toLowerCase() !== 'secops_admin') {
+        return jsonResponse(
+          {
+            success: false,
+            errorCode: 'ADMIN_DESIGNATED_PRINCIPAL_ONLY',
+            error: `Forbidden: Server-side Gmail OAuth sender for ${ADMIN_DESIGNATED_GMAIL_SENDER} may only be connected by secops_admin.`
+          },
+          403,
+          origin,
+          undefined,
+          env
+        );
+      }
+      if (!env.DB) return jsonResponse({ success: false, error: 'Database binding unavailable (fail-closed).' }, 503, origin, undefined, env);
+      const rawAppOrigin = resolveWorkerPublicOriginWeb(request, url, env);
+      const trustedAppOrigin =
+        sanitizeTrustedAppOrigin(rawAppOrigin, [env.APP_URL, env.ZERO_TRUST_ORIGIN]) || 'http://localhost:3000';
+      const trustedOpenerOrigin =
+        sanitizeTrustedAppOrigin(origin, [trustedAppOrigin, env.APP_URL, env.ZERO_TRUST_ORIGIN]) || trustedAppOrigin;
+      const adminUserRow: any = await env.DB.prepare('SELECT id, username FROM users WHERE id = ? LIMIT 1')
+        .bind(auth.caller.sub)
+        .first();
+      const result = await startGmailOAuthConnectWeb({
+        env,
+        db: env.DB,
+        adminUserId: adminUserRow?.id || auth.caller.sub,
+        adminUsername: adminUserRow?.username || auth.caller.username,
+        adminSessionId: request.headers.get('X-Admin-Session-ID')?.trim() || undefined,
+        appOrigin: trustedAppOrigin,
+        openerOrigin: trustedOpenerOrigin,
+        jwtSecret
+      });
+      return jsonResponse(result, result.status, origin, undefined, env);
+    }
+
+    if (path === '/api/system/email-config/gmail/disconnect' && method === 'POST') {
+      const auth = await authenticateAdminWorker(request, env, jwtSecret, origin);
+      if ('response' in auth) return auth.response;
+      if (String(auth.caller.username || '').toLowerCase() !== 'secops_admin') {
+        return jsonResponse(
+          {
+            success: false,
+            errorCode: 'ADMIN_DESIGNATED_PRINCIPAL_ONLY',
+            error: 'Forbidden: Only secops_admin may disconnect the designated server Gmail OAuth sender.'
+          },
+          403,
+          origin,
+          undefined,
+          env
+        );
+      }
+      if (!env.DB) return jsonResponse({ success: false, error: 'Database binding unavailable (fail-closed).' }, 503, origin, undefined, env);
+      const appOrigin = resolveWorkerPublicOriginWeb(request, url, env);
+      const result = await disconnectGmailSenderWeb({
+        env,
+        db: env.DB,
+        adminUsername: auth.caller.username,
+        appOrigin,
+        jwtSecret
+      });
+      return jsonResponse({
+        ...result,
+        providerStatus: await getLiveEmailProviderStatusWeb(env, env.DB, appOrigin)
+      }, result.status, origin, undefined, env);
+    }
+
+    if ((path === GMAIL_CALLBACK_PATH || path === `${GMAIL_CALLBACK_PATH}/`) && method === 'GET') {
+      if (!env.DB) {
+        return jsonResponse({ success: false, error: 'Database binding unavailable (fail-closed).' }, 503, origin, undefined, env);
+      }
+      const appOrigin = resolveWorkerPublicOriginWeb(request, url, env);
+      const cbResult = await handleGmailOAuthCallbackWeb({
+        env,
+        db: env.DB,
+        code: url.searchParams.get('code') || undefined,
+        state: url.searchParams.get('state') || undefined,
+        error: url.searchParams.get('error') || undefined,
+        errorDescription: url.searchParams.get('error_description') || undefined,
+        appOrigin,
+        jwtSecret
+      });
+      const html = renderGmailOAuthPopupHtml({
+        success: cbResult.success,
+        connectionState: cbResult.connectionState,
+        message: cbResult.message,
+        senderEmail: cbResult.senderEmail,
+        errorCode: cbResult.errorCode,
+        openerOrigin: cbResult.openerOrigin || null,
+        allowedOrigins: [env.APP_URL, env.ZERO_TRUST_ORIGIN, appOrigin]
+      });
+      return new Response(html, {
+        status: cbResult.status,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store'
+        }
+      });
     }
 
     const renewPermMatch = path.match(/^\/api\/system\/users\/([^/]+)\/renew-email-permission$/);
@@ -3722,8 +3933,19 @@ export default {
         await env.DB.prepare('UPDATE email_ownership_challenges SET consumed = 1, consumed_at = ? WHERE request_id = ? AND consumed = 0')
           .bind(nowIso, reqRow.id).run();
         await logSecurityEvent(env.DB, auth.caller.username, path, 10, 'ALLOWED', `[EMAIL ASSOCIATION REJECTED] Admin [${auth.caller.username}] rejected email [${maskEmailStrictWeb(reqRow.requested_email)}] for [${targetUser.username}].`, 1.0, 'EMAIL_ASSOCIATION_REJECTED', jwtSecret, env);
+        const notificationDelivery = await notifyWorkerEmailReviewDecision({
+          env,
+          db: env.DB,
+          userId: targetUser.id,
+          username: targetUser.username,
+          targetEmail: reqRow.requested_email,
+          decision: 'REJECTED',
+          reviewedBy: auth.caller.username,
+          reason: rejectReason,
+          requestId: reqRow.id
+        });
         const updatedReq = await env.DB.prepare('SELECT * FROM email_association_requests WHERE id = ? LIMIT 1').bind(reqRow.id).first();
-        return jsonResponse({ success: true, request: updatedReq }, 200, origin, undefined, env);
+        return jsonResponse({ success: true, request: updatedReq, notificationSent: notificationDelivery.sent }, 200, origin, undefined, env);
       }
 
       if (!Number(reqRow.ownership_verified)) {
@@ -3759,9 +3981,21 @@ export default {
         .bind(nowIso, targetUser.id).run();
 
       await logSecurityEvent(env.DB, auth.caller.username, path, 5, 'ALLOWED', `[EMAIL ASSOCIATION APPROVED] Admin [${auth.caller.username}] activated [${maskEmailStrictWeb(reqRow.requested_email)}] for [${targetUser.username}] (${targetUser.id})${approvalExpiresIso ? ` valid until ${approvalExpiresIso}` : ''}.`, 1.0, reqRow.permission_scope === 'MONTHLY_RENEWAL' ? 'ADMIN_EMAIL_MONTHLY_RENEWAL' : 'EMAIL_ASSOCIATION_APPROVED', jwtSecret, env);
+      const notificationDelivery = await notifyWorkerEmailReviewDecision({
+        env,
+        db: env.DB,
+        userId: targetUser.id,
+        username: targetUser.username,
+        targetEmail: reqRow.requested_email,
+        decision: 'APPROVED',
+        reviewedBy: auth.caller.username,
+        expiresAt: approvalExpiresIso,
+        requestId: reqRow.id
+      });
       const updatedReq: any = await env.DB.prepare('SELECT * FROM email_association_requests WHERE id = ? LIMIT 1').bind(reqRow.id).first();
       return jsonResponse({
         success: true,
+        notificationSent: notificationDelivery.sent,
         request: updatedReq
           ? {
               ...updatedReq,
@@ -4811,6 +5045,20 @@ export default {
       return jsonResponse({ success: false, error: 'Admin security endpoint not found.' }, 404, origin, undefined, env);
     }
 
+    if (path.startsWith('/api/oauth/') || path.startsWith('/api/system/')) {
+      return jsonResponse(
+        {
+          success: false,
+          errorCode: 'API_ROUTE_NOT_FOUND',
+          error: `API route not found: ${method} ${path}`
+        },
+        404,
+        origin,
+        undefined,
+        env
+      );
+    }
+
     // 14. 15-STEP IN-LINE VERIFICATION ENGINE & INVOCATION INTERCEPTION ROUTE (/api/:route & /api/v1/verify/invoke)
     if (path.startsWith('/api/')) {
       const verificationStartTime = performance.now();
@@ -5184,6 +5432,20 @@ export default {
           }
         }, 403, origin, failClosedLatency, env);
       }
+    }
+
+    if (path.startsWith('/api/') || path === '/api') {
+      return jsonResponse(
+        {
+          success: false,
+          errorCode: 'API_ROUTE_NOT_FOUND',
+          error: `API route not found: ${method} ${path}`
+        },
+        404,
+        origin,
+        undefined,
+        env
+      );
     }
 
     return new Response('Not Found', { status: 404 });
@@ -7255,55 +7517,1112 @@ async function verifyResendSendingDomainWeb(
   }
 }
 
-function getEmailProviderStatusWeb(env: Env) {
+function resolveWorkerPublicOriginWeb(request: Request, url: URL, env: Env): string {
+  const fwdProto = request.headers.get('X-Forwarded-Proto')?.split(',')[0]?.trim();
+  const fwdHost = request.headers.get('X-Forwarded-Host')?.split(',')[0]?.trim();
+  if (fwdHost && !fwdHost.startsWith('0.0.0.0')) {
+    return `${fwdProto || 'https'}://${fwdHost}`.replace(/\/+$/, '');
+  }
+  const host = request.headers.get('Host')?.trim();
+  if (host && !host.startsWith('0.0.0.0')) {
+    const proto = url.protocol.replace(/:$/, '') || (host.startsWith('localhost') || host.startsWith('127.0.0.1') ? 'http' : 'https');
+    return `${proto}://${host}`.replace(/\/+$/, '');
+  }
+  if (url.origin && url.origin !== 'null') return url.origin.replace(/\/+$/, '');
+  return (env.APP_URL || 'http://localhost:3000').replace(/\/+$/, '');
+}
+
+function tryGetWorkerGmailKeyRing(
+  env: Env
+):
+  | { ok: true; ring: GmailEncryptionKeyRing; code?: string; message?: string }
+  | { ok: false; ring?: GmailEncryptionKeyRing; code: string; message: string } {
+  try {
+    const ring = resolveGmailEncryptionKeyRing({
+      GMAIL_TOKEN_ENCRYPTION_KEY: env.GMAIL_TOKEN_ENCRYPTION_KEY,
+      GMAIL_TOKEN_ENCRYPTION_KEY_ID: env.GMAIL_TOKEN_ENCRYPTION_KEY_ID,
+      GMAIL_TOKEN_ENCRYPTION_PREVIOUS_KEYS: env.GMAIL_TOKEN_ENCRYPTION_PREVIOUS_KEYS
+    });
+    return { ok: true, ring };
+  } catch (err: any) {
+    if (err instanceof GmailCryptoError) {
+      return { ok: false, code: err.code, message: err.message };
+    }
+    return {
+      ok: false,
+      code: 'GMAIL_ENCRYPTION_KEY_MISSING',
+      message: err?.message || 'GMAIL_TOKEN_ENCRYPTION_KEY is missing or invalid.'
+    };
+  }
+}
+
+function formatDeliveryLifecycleLabelWeb(state: GmailDeliveryLifecycleState): string {
+  switch (state) {
+    case 'NOT_CONFIGURED':
+      return 'Not configured';
+    case 'OAUTH_PENDING':
+      return 'OAuth connection pending';
+    case 'CONNECTED':
+      return 'Connected';
+    case 'TOKEN_EXPIRED':
+      return 'Token expired';
+    case 'ACCESS_REVOKED':
+      return 'Access revoked';
+    case 'SENDING':
+      return 'Sending';
+    case 'PROVIDER_ACCEPTED':
+      return 'Provider accepted';
+    case 'DELIVERY_CONFIRMED':
+      return 'Delivery confirmed';
+    case 'FAILED':
+      return 'Failed';
+    default:
+      return 'Not configured';
+  }
+}
+
+async function getGmailSenderStatusWeb(env: Env, db?: any, appOrigin?: string) {
+  const clientId = env.GMAIL_CLIENT_ID?.trim() || '';
+  const clientSecret = env.GMAIL_CLIENT_SECRET?.trim() || '';
+  const clientIdConfigured = Boolean(clientId);
+  const clientIdValidFormat = isValidGoogleOAuthClientId(clientId);
+  const clientSecretConfigured = Boolean(clientSecret);
+  const clientConfigured = Boolean(clientIdConfigured && clientIdValidFormat && clientSecretConfigured);
+  const keyCheck = tryGetWorkerGmailKeyRing(env);
+  const configuredRedirect = getConfiguredGmailRedirectUri(env);
+  const safeOrigin = sanitizeTrustedAppOrigin(appOrigin, [env.APP_URL, env.ZERO_TRUST_ORIGIN]) || 'http://localhost:3000';
+  const callbackUrl = buildGmailCallbackUrl(safeOrigin, configuredRedirect);
+
+  const rawEmailFrom = env.EMAIL_FROM?.trim() || '';
+  const angleMatch = rawEmailFrom.match(/<([^<>]+)>/);
+  const normalizedEmailFrom = (angleMatch ? angleMatch[1] : rawEmailFrom).trim().toLowerCase();
+  const emailFromConfigured = Boolean(normalizedEmailFrom);
+  const emailFromMatchesDesignatedSender = normalizedEmailFrom === ADMIN_DESIGNATED_GMAIL_SENDER;
+
+  const missingOrInvalidConfig: string[] = [];
+  if (!clientIdConfigured) missingOrInvalidConfig.push('GMAIL_CLIENT_ID (missing)');
+  else if (!clientIdValidFormat) missingOrInvalidConfig.push('GMAIL_CLIENT_ID (must end with .apps.googleusercontent.com)');
+  if (!clientSecretConfigured) missingOrInvalidConfig.push('GMAIL_CLIENT_SECRET (missing)');
+  if (!keyCheck.ok) missingOrInvalidConfig.push(`GMAIL_TOKEN_ENCRYPTION_KEY (${keyCheck.code === 'GMAIL_ENCRYPTION_KEY_INVALID_LENGTH' ? 'must decode to exact 32 bytes' : 'missing'})`);
+  if (!emailFromConfigured) missingOrInvalidConfig.push(`EMAIL_FROM (missing; set to ${ADMIN_DESIGNATED_GMAIL_SENDER})`);
+  else if (!emailFromMatchesDesignatedSender) missingOrInvalidConfig.push(`EMAIL_FROM (does not match ${ADMIN_DESIGNATED_GMAIL_SENDER})`);
+  if (!configuredRedirect) missingOrInvalidConfig.push('GOOGLE_OAUTH_REDIRECT_URI (missing or invalid HTTP/HTTPS callback URL)');
+
+  let credRow: any = null;
+  let hasPendingState = false;
+  if (db) {
+    try {
+      credRow = await db.prepare("SELECT * FROM gmail_sender_credentials WHERE id = 'primary' LIMIT 1").first();
+      const pendingRow = await db
+        .prepare('SELECT state FROM gmail_oauth_states WHERE consumed = 0 AND expires_at > ? LIMIT 1')
+        .bind(new Date().toISOString())
+        .first();
+      hasPendingState = Boolean(pendingRow);
+    } catch {
+      // Table may not exist if pre-0010 DB
+    }
+  }
+
+  // Never mark CONNECTED before a real Google OAuth callback stores verified DB credentials
+  let connectionState: GmailConnectionState = 'NOT_CONFIGURED';
+  if (credRow?.connection_status) {
+    connectionState = credRow.connection_status as GmailConnectionState;
+  } else if (hasPendingState) {
+    connectionState = 'OAUTH_PENDING';
+  }
+
+  // Never let a pending OAuth state mask TOKEN_EXPIRED / ACCESS_REVOKED / CONNECTED
+  if (hasPendingState && connectionState === 'NOT_CONFIGURED') {
+    connectionState = 'OAUTH_PENDING';
+  }
+
+  const rawLastSend = String(credRow?.last_send_status || 'IDLE').toUpperCase();
+  let lastDeliveryState: GmailDeliveryLifecycleState = connectionState;
+  if (rawLastSend === 'SENDING') lastDeliveryState = 'SENDING';
+  else if (rawLastSend === 'PROVIDER_ACCEPTED') lastDeliveryState = 'PROVIDER_ACCEPTED';
+  else if (rawLastSend === 'DELIVERY_CONFIRMED') lastDeliveryState = 'DELIVERY_CONFIRMED';
+  else if (rawLastSend === 'FAILED') lastDeliveryState = 'FAILED';
+
+  const connected =
+    Boolean(credRow) &&
+    connectionState === 'CONNECTED' &&
+    clientConfigured &&
+    keyCheck.ok;
+
+  return {
+    designatedSender: ADMIN_DESIGNATED_GMAIL_SENDER,
+    connectedEmail: credRow?.sender_email || (connected ? ADMIN_DESIGNATED_GMAIL_SENDER : null),
+    connectionState,
+    connectionLabel: formatConnectionStateLabel(connectionState),
+    lastDeliveryState,
+    lastDeliveryLabel: formatDeliveryLifecycleLabelWeb(lastDeliveryState),
+    scopes: credRow?.scope ? String(credRow.scope).split(/\s+/).filter(Boolean) : [...GMAIL_OAUTH_SCOPES],
+    clientConfigured,
+    clientIdConfigured,
+    clientIdValidFormat,
+    clientSecretConfigured,
+    encryptionKeyConfigured: keyCheck.ok,
+    encryptionKeyId: keyCheck.ok ? keyCheck.ring.activeKeyId : 'unconfigured',
+    encryptionPreviousKeysCount: keyCheck.ok ? Math.max(0, keyCheck.ring.allKeys.length - 1) : 0,
+    emailFromConfigured,
+    emailFromMatchesDesignatedSender,
+    redirectUriConfigured: Boolean(configuredRedirect),
+    missingOrInvalidConfig,
+    connected,
+    oauthPending: hasPendingState,
+    callbackPath: GMAIL_CALLBACK_PATH,
+    callbackUrl,
+    recommendedRedirectUris: RECOMMENDED_GMAIL_REDIRECT_URIS,
+    connectedAt: credRow?.connected_at || null,
+    connectedBy: credRow?.connected_by_username || null,
+    lastSendAt: credRow?.last_send_at || null,
+    lastMessageId: credRow?.last_message_id || null,
+    lastErrorCode: credRow?.last_error_code || null,
+    lastError: credRow?.last_error || null,
+    updatedAt: credRow?.updated_at || null
+  };
+}
+
+async function startGmailOAuthConnectWeb(params: {
+  env: Env;
+  db: any;
+  adminUserId: string;
+  adminUsername: string;
+  adminSessionId?: string;
+  appOrigin: string;
+  openerOrigin?: string;
+  jwtSecret: string;
+}) {
+  if (params.adminUsername.toLowerCase() !== 'secops_admin') {
+    return {
+      success: false,
+      status: 403,
+      errorCode: 'ADMIN_DESIGNATED_PRINCIPAL_ONLY',
+      error: `Forbidden: Server-side Gmail OAuth sender for ${ADMIN_DESIGNATED_GMAIL_SENDER} may only be connected by secops_admin.`,
+      gmailSender: await getGmailSenderStatusWeb(params.env, params.db, params.appOrigin)
+    };
+  }
+
+  const clientId = params.env.GMAIL_CLIENT_ID?.trim() || '';
+  const clientSecret = params.env.GMAIL_CLIENT_SECRET?.trim() || '';
+  if (!clientId || !clientSecret) {
+    return {
+      success: false,
+      status: 503,
+      errorCode: 'GMAIL_OAUTH_CLIENT_UNCONFIGURED',
+      error: 'Server-side Gmail OAuth is not configured: set GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET on the server before connecting.',
+      gmailSender: await getGmailSenderStatusWeb(params.env, params.db, params.appOrigin)
+    };
+  }
+  if (!isValidGoogleOAuthClientId(clientId)) {
+    return {
+      success: false,
+      status: 503,
+      errorCode: 'GMAIL_OAUTH_CLIENT_ID_INVALID',
+      error: 'GMAIL_CLIENT_ID must be a valid Google Web OAuth Client ID ending in .apps.googleusercontent.com.',
+      gmailSender: await getGmailSenderStatusWeb(params.env, params.db, params.appOrigin)
+    };
+  }
+
+  const keyCheck = tryGetWorkerGmailKeyRing(params.env);
+  if (!keyCheck.ok) {
+    return {
+      success: false,
+      status: 503,
+      errorCode: keyCheck.code,
+      error: keyCheck.message,
+      gmailSender: await getGmailSenderStatusWeb(params.env, params.db, params.appOrigin)
+    };
+  }
+
+  const safeAppOrigin =
+    sanitizeTrustedAppOrigin(params.appOrigin, [params.env.APP_URL, params.env.ZERO_TRUST_ORIGIN]) ||
+    'http://localhost:3000';
+  const safeOpenerOrigin = sanitizeTrustedAppOrigin(params.openerOrigin, [
+    safeAppOrigin,
+    params.env.APP_URL,
+    params.env.ZERO_TRUST_ORIGIN
+  ]);
+
+  const state = generateCryptoUrlToken(32);
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const expiresAtIso = new Date(nowMs + 10 * 60 * 1000).toISOString();
+  const redirectUri = buildGmailCallbackUrl(safeAppOrigin, getConfiguredGmailRedirectUri(params.env));
+
+  await params.db.prepare('UPDATE gmail_oauth_states SET consumed = 1, consumed_at = ? WHERE admin_user_id = ? AND consumed = 0')
+    .bind(nowIso, params.adminUserId)
+    .run();
+
+  await params.db.prepare(
+    `INSERT INTO gmail_oauth_states (
+      state, admin_user_id, admin_username, admin_session_id,
+      expected_sender_email, redirect_uri, opener_origin, expires_at, consumed, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+  ).bind(
+    state,
+    params.adminUserId,
+    params.adminUsername,
+    params.adminSessionId || null,
+    ADMIN_DESIGNATED_GMAIL_SENDER,
+    redirectUri,
+    safeOpenerOrigin || safeAppOrigin,
+    expiresAtIso,
+    nowIso
+  ).run();
+
+  const authParams = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    response_type: 'code',
+    scope: GMAIL_OAUTH_SCOPES.join(' '),
+    access_type: 'offline',
+    prompt: 'consent',
+    include_granted_scopes: 'true',
+    login_hint: ADMIN_DESIGNATED_GMAIL_SENDER,
+    state
+  });
+  const authorizationUrl = `https://accounts.google.com/o/oauth2/v2/auth?${authParams.toString()}`;
+
+  await logSecurityEvent(
+    params.db,
+    params.adminUsername,
+    '/api/system/email-config/gmail/connect',
+    5,
+    'ALLOWED',
+    `[GMAIL OAUTH INITIATED] Administrator [${params.adminUsername}] initiated server-side Gmail OAuth consent for [${ADMIN_DESIGNATED_GMAIL_SENDER}].`,
+    0.8,
+    'ADMIN_GMAIL_OAUTH_INITIATED',
+    params.jwtSecret,
+    params.env
+  );
+
+  return {
+    success: true,
+    status: 200,
+    authorizationUrl,
+    redirectUri,
+    stateExpiresInSeconds: 600,
+    gmailSender: await getGmailSenderStatusWeb(params.env, params.db, params.appOrigin)
+  };
+}
+
+async function handleGmailOAuthCallbackWeb(params: {
+  env: Env;
+  db: any;
+  code?: string;
+  state?: string;
+  error?: string;
+  errorDescription?: string;
+  appOrigin: string;
+  jwtSecret: string;
+}): Promise<{
+  success: boolean;
+  status: number;
+  connectionState: GmailConnectionState;
+  errorCode?: string;
+  message: string;
+  senderEmail?: string;
+  openerOrigin?: string | null;
+}> {
+  const cleanState = typeof params.state === 'string' ? params.state.trim() : '';
+  if (!cleanState || cleanState.length < 16) {
+    return {
+      success: false,
+      status: 400,
+      connectionState: 'FAILED',
+      errorCode: 'OAUTH_STATE_MISSING',
+      message: 'Missing or invalid OAuth CSRF state parameter.'
+    };
+  }
+
+  const stateRow: any = await params.db.prepare('SELECT * FROM gmail_oauth_states WHERE state = ? LIMIT 1')
+    .bind(cleanState)
+    .first();
+  if (!stateRow) {
+    return {
+      success: false,
+      status: 400,
+      connectionState: 'FAILED',
+      errorCode: 'OAUTH_STATE_INVALID',
+      message: 'OAuth state is unknown or has been purged.'
+    };
+  }
+
+  if (Number(stateRow.consumed) === 1) {
+    return {
+      success: false,
+      status: 409,
+      connectionState: 'FAILED',
+      errorCode: 'OAUTH_STATE_REPLAYED',
+      message: 'OAuth state token was already consumed. Start a new Connect Gmail Sender request.',
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  if (new Date(stateRow.expires_at).getTime() <= Date.now()) {
+    await params.db.prepare('UPDATE gmail_oauth_states SET consumed = 1, consumed_at = ? WHERE state = ?')
+      .bind(nowIso, cleanState)
+      .run();
+    return {
+      success: false,
+      status: 410,
+      connectionState: 'FAILED',
+      errorCode: 'OAUTH_STATE_EXPIRED',
+      message: 'OAuth authorization session expired (10-minute limit). Please click Connect Gmail Sender again.',
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+
+  const cas: any = await params.db.prepare('UPDATE gmail_oauth_states SET consumed = 1, consumed_at = ? WHERE state = ? AND consumed = 0')
+    .bind(nowIso, cleanState)
+    .run();
+  if ((cas?.meta?.changes ?? cas?.changes ?? 0) === 0) {
+    return {
+      success: false,
+      status: 409,
+      connectionState: 'FAILED',
+      errorCode: 'OAUTH_STATE_REPLAYED',
+      message: 'OAuth state token was already consumed concurrently.',
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+
+  if (params.error) {
+    const isDenied = params.error === 'access_denied';
+    const nextConnState: GmailConnectionState = isDenied ? 'ACCESS_REVOKED' : 'FAILED';
+    const detail = params.errorDescription || params.error;
+    await logSecurityEvent(
+      params.db,
+      stateRow.admin_username,
+      GMAIL_CALLBACK_PATH,
+      20,
+      'BLOCKED',
+      `[GMAIL OAUTH CANCELLED/DENIED] Admin [${stateRow.admin_username}] OAuth callback returned [${params.error}]: ${detail}`,
+      1.0,
+      'ADMIN_GMAIL_OAUTH_FAILED',
+      params.jwtSecret,
+      params.env
+    );
+    return {
+      success: false,
+      status: 400,
+      connectionState: nextConnState,
+      errorCode: isDenied ? 'OAUTH_ACCESS_DENIED' : 'OAUTH_CALLBACK_ERROR',
+      message: isDenied
+        ? `Google OAuth consent was cancelled or denied (${detail}). Ensure ${ADMIN_DESIGNATED_GMAIL_SENDER} is added as an Audience Test User in Google Cloud Console if the app is in Testing mode.`
+        : `Google OAuth returned error: ${detail}`,
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+
+  const code = typeof params.code === 'string' ? params.code.trim() : '';
+  if (!code) {
+    return {
+      success: false,
+      status: 400,
+      connectionState: 'FAILED',
+      errorCode: 'OAUTH_CODE_MISSING',
+      message: 'Missing Google authorization code in callback query.',
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+
+  const clientId = params.env.GMAIL_CLIENT_ID?.trim() || '';
+  const clientSecret = params.env.GMAIL_CLIENT_SECRET?.trim() || '';
+  if (!clientId || !clientSecret || !isValidGoogleOAuthClientId(clientId)) {
+    return {
+      success: false,
+      status: 503,
+      connectionState: 'NOT_CONFIGURED',
+      errorCode: !clientId || !clientSecret ? 'GMAIL_OAUTH_CLIENT_UNCONFIGURED' : 'GMAIL_OAUTH_CLIENT_ID_INVALID',
+      message: 'Server-side GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET are missing or invalid.',
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+
+  const configuredRedirect = getConfiguredGmailRedirectUri(params.env);
+  if (configuredRedirect && stateRow.redirect_uri !== configuredRedirect) {
+    return {
+      success: false,
+      status: 400,
+      connectionState: 'FAILED',
+      errorCode: 'OAUTH_REDIRECT_URI_MISMATCH',
+      message: 'OAuth state redirect URI does not match configured deployment redirect URI.',
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+
+  let tokenData: any;
+  try {
+    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        code,
+        client_id: clientId,
+        client_secret: clientSecret,
+        redirect_uri: stateRow.redirect_uri,
+        grant_type: 'authorization_code'
+      }).toString()
+    });
+    tokenData = await tokenRes.json().catch(() => ({}));
+    if (!tokenRes.ok || !tokenData?.access_token) {
+      const msg = tokenData?.error_description || tokenData?.error || `Token exchange failed (HTTP ${tokenRes.status}).`;
+      await logSecurityEvent(
+        params.db,
+        stateRow.admin_username,
+        GMAIL_CALLBACK_PATH,
+        25,
+        'BLOCKED',
+        `[GMAIL OAUTH TOKEN EXCHANGE FAILED] ${msg}`,
+        1.0,
+        'ADMIN_GMAIL_OAUTH_FAILED',
+        params.jwtSecret,
+        params.env
+      );
+      return {
+        success: false,
+        status: 502,
+        connectionState: 'FAILED',
+        errorCode: 'GMAIL_TOKEN_EXCHANGE_FAILED',
+        message: `Google token exchange failed: ${msg}`,
+        openerOrigin: stateRow.opener_origin || null
+      };
+    }
+  } catch (err: any) {
+    return {
+      success: false,
+      status: 502,
+      connectionState: 'FAILED',
+      errorCode: 'GMAIL_TOKEN_EXCHANGE_NETWORK_ERROR',
+      message: err?.message || 'Network failure contacting Google OAuth token endpoint.',
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+
+  // Verify granted scope includes gmail.send
+  const rawGrantedScope = typeof tokenData.scope === 'string' ? tokenData.scope.trim() : '';
+  const grantedScopeTokens = rawGrantedScope.split(/\s+/).filter(Boolean);
+  if (rawGrantedScope && !grantedScopeTokens.includes(GMAIL_SEND_SCOPE)) {
+    try {
+      const tokToRevoke = tokenData.refresh_token || tokenData.access_token;
+      if (tokToRevoke) {
+        await fetch('https://oauth2.googleapis.com/revoke', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ token: String(tokToRevoke) }).toString()
+        }).catch(() => undefined);
+      }
+    } catch {
+      // ignore revoke network failure
+    }
+    await logSecurityEvent(
+      params.db,
+      stateRow.admin_username,
+      GMAIL_CALLBACK_PATH,
+      65,
+      'BLOCKED',
+      `[GMAIL OAUTH SCOPE MISSING] OAuth grant lacked required gmail.send scope (received: ${rawGrantedScope}). Tokens rejected and revoked.`,
+      1.0,
+      'ADMIN_GMAIL_OAUTH_FAILED',
+      params.jwtSecret,
+      params.env
+    );
+    return {
+      success: false,
+      status: 403,
+      connectionState: 'FAILED',
+      errorCode: 'GMAIL_SCOPE_NOT_GRANTED',
+      message: `Google OAuth consent did not grant the required gmail.send permission (${GMAIL_SEND_SCOPE}). Tokens were rejected.`,
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+
+  let googleEmail = '';
+  let googleEmailVerified = false;
+  let googleSub: string | null = null;
+  try {
+    const userinfoRes = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+      headers: { Authorization: `Bearer ${tokenData.access_token}` }
+    });
+    const userinfo: any = await userinfoRes.json().catch(() => ({}));
+    if (!userinfoRes.ok || !userinfo?.email) {
+      return {
+        success: false,
+        status: 502,
+        connectionState: 'FAILED',
+        errorCode: 'GMAIL_USERINFO_FAILED',
+        message: 'Could not verify authenticated Google account identity from userinfo endpoint.',
+        openerOrigin: stateRow.opener_origin || null
+      };
+    }
+    googleEmail = String(userinfo.email).trim().toLowerCase();
+    googleEmailVerified = userinfo.verified_email === true || userinfo.email_verified === true;
+    googleSub = typeof userinfo.id === 'string' ? userinfo.id : typeof userinfo.sub === 'string' ? userinfo.sub : null;
+  } catch (err: any) {
+    return {
+      success: false,
+      status: 502,
+      connectionState: 'FAILED',
+      errorCode: 'GMAIL_USERINFO_NETWORK_ERROR',
+      message: err?.message || 'Network failure verifying authenticated Google account.',
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+
+  if (!googleEmailVerified || googleEmail !== String(stateRow.expected_sender_email).toLowerCase()) {
+    try {
+      const tokToRevoke = tokenData.refresh_token || tokenData.access_token;
+      if (tokToRevoke) {
+        await fetch('https://oauth2.googleapis.com/revoke', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ token: String(tokToRevoke) }).toString()
+        }).catch(() => undefined);
+      }
+    } catch {
+      // ignore revoke network failure
+    }
+    await logSecurityEvent(
+      params.db,
+      stateRow.admin_username,
+      GMAIL_CALLBACK_PATH,
+      80,
+      'BLOCKED',
+      `[GMAIL SENDER ACCOUNT MISMATCH] Rejected OAuth grant for [${googleEmail || 'unknown'}] (verified=${googleEmailVerified}). Expected [${stateRow.expected_sender_email}]. Tokens were NOT stored.`,
+      1.2,
+      'ADMIN_GMAIL_OAUTH_MISMATCH',
+      params.jwtSecret,
+      params.env
+    );
+    return {
+      success: false,
+      status: 403,
+      connectionState: 'FAILED',
+      errorCode: 'GMAIL_ACCOUNT_MISMATCH',
+      message: `Authenticated Google account [${googleEmail || 'unknown'}] does not match required designated sender [${stateRow.expected_sender_email}]. Tokens were rejected and not stored.`,
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+
+  const keyCheck = tryGetWorkerGmailKeyRing(params.env);
+  if (!keyCheck.ok) {
+    return {
+      success: false,
+      status: 503,
+      connectionState: 'FAILED',
+      errorCode: keyCheck.code,
+      message: keyCheck.message,
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+
+  const existingCred: any = await params.db
+    .prepare("SELECT google_sub, encrypted_refresh_token FROM gmail_sender_credentials WHERE id = 'primary' LIMIT 1")
+    .first();
+
+  if (existingCred?.google_sub && googleSub && existingCred.google_sub !== googleSub) {
+    try {
+      const tokToRevoke = tokenData.refresh_token || tokenData.access_token;
+      if (tokToRevoke) {
+        await fetch('https://oauth2.googleapis.com/revoke', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ token: String(tokToRevoke) }).toString()
+        }).catch(() => undefined);
+      }
+    } catch {
+      // ignore revoke network failure
+    }
+    await logSecurityEvent(
+      params.db,
+      stateRow.admin_username,
+      GMAIL_CALLBACK_PATH,
+      85,
+      'BLOCKED',
+      `[GMAIL SUB MISMATCH] Google subject changed unexpectedly during reconnect (${existingCred.google_sub} -> ${googleSub}).`,
+      1.2,
+      'ADMIN_GMAIL_OAUTH_MISMATCH',
+      params.jwtSecret,
+      params.env
+    );
+    return {
+      success: false,
+      status: 403,
+      connectionState: 'FAILED',
+      errorCode: 'GMAIL_SUB_MISMATCH',
+      message: 'Google account subject identifier (sub) did not match the existing connected identity. Disconnect first before re-binding.',
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+
+  let refreshTokenToStore = typeof tokenData.refresh_token === 'string' ? tokenData.refresh_token.trim() : '';
+  if (!refreshTokenToStore && existingCred?.encrypted_refresh_token) {
+    try {
+      refreshTokenToStore = await decryptGmailSecret(existingCred.encrypted_refresh_token, keyCheck.ring);
+    } catch {
+      refreshTokenToStore = '';
+    }
+  }
+
+  if (!refreshTokenToStore) {
+    return {
+      success: false,
+      status: 400,
+      connectionState: 'FAILED',
+      errorCode: 'GMAIL_REFRESH_TOKEN_MISSING',
+      message: 'Google did not return an offline refresh_token. Remove prior app access in Google Account permissions and reconnect with prompt=consent.',
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+
+  const encryptedRefresh = await encryptGmailSecret(refreshTokenToStore, keyCheck.ring);
+  const encryptedAccess = await encryptGmailSecret(String(tokenData.access_token), keyCheck.ring);
+  const expiresInSec = Number(tokenData.expires_in) > 0 ? Number(tokenData.expires_in) : 3500;
+  const accessExpiresIso = new Date(Date.now() + expiresInSec * 1000).toISOString();
+  const grantedScope = rawGrantedScope || GMAIL_OAUTH_SCOPES.join(' ');
+
+  await params.db.prepare(
+    `INSERT INTO gmail_sender_credentials (
+      id, sender_email, google_sub, scope, encrypted_refresh_token, cipher_version,
+      encrypted_access_token, access_token_expires_at, connection_status,
+      last_error_code, last_error, last_send_status, connected_at,
+      connected_by_id, connected_by_username, updated_at
+    ) VALUES ('primary', ?, ?, ?, ?, 'aes-256-gcm-v2', ?, ?, 'CONNECTED', NULL, NULL, 'IDLE', ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      sender_email = excluded.sender_email,
+      google_sub = excluded.google_sub,
+      scope = excluded.scope,
+      encrypted_refresh_token = excluded.encrypted_refresh_token,
+      cipher_version = excluded.cipher_version,
+      encrypted_access_token = excluded.encrypted_access_token,
+      access_token_expires_at = excluded.access_token_expires_at,
+      connection_status = 'CONNECTED',
+      last_error_code = NULL,
+      last_error = NULL,
+      connected_at = excluded.connected_at,
+      connected_by_id = excluded.connected_by_id,
+      connected_by_username = excluded.connected_by_username,
+      updated_at = excluded.updated_at`
+  ).bind(
+    googleEmail,
+    googleSub,
+    grantedScope,
+    encryptedRefresh,
+    encryptedAccess,
+    accessExpiresIso,
+    nowIso,
+    stateRow.admin_user_id,
+    stateRow.admin_username,
+    nowIso
+  ).run();
+
+  await logSecurityEvent(
+    params.db,
+    stateRow.admin_username,
+    GMAIL_CALLBACK_PATH,
+    0,
+    'ALLOWED',
+    `[GMAIL SENDER CONNECTED] Administrator [${stateRow.admin_username}] verified and encrypted offline Gmail OAuth sender credentials for [${googleEmail}] (keyId=${keyCheck.ring.activeKeyId}).`,
+    1.1,
+    'ADMIN_GMAIL_OAUTH_CONNECTED',
+    params.jwtSecret,
+    params.env
+  );
+
+  return {
+    success: true,
+    status: 200,
+    connectionState: 'CONNECTED',
+    senderEmail: googleEmail,
+    message: `Server-side Gmail OAuth sender connected and encrypted for ${googleEmail}.`,
+    openerOrigin: stateRow.opener_origin || null
+  };
+}
+
+async function markGmailConnectionErrorWeb(db: any, params: {
+  connectionState: GmailConnectionState;
+  errorCode: string;
+  error: string;
+}) {
+  if (!db) return;
+  try {
+    await db.prepare(
+      `UPDATE gmail_sender_credentials
+       SET connection_status = ?, last_error_code = ?, last_error = ?,
+           last_send_status = 'FAILED', encrypted_access_token = NULL,
+           access_token_expires_at = NULL, updated_at = ?
+       WHERE id = 'primary'`
+    ).bind(params.connectionState, params.errorCode, params.error.slice(0, 240), new Date().toISOString()).run();
+  } catch {
+    // ignore
+  }
+}
+
+async function updateGmailSendLifecycleWeb(db: any, params: {
+  sendStatus: 'SENDING' | 'PROVIDER_ACCEPTED' | 'DELIVERY_CONFIRMED' | 'FAILED';
+  messageId?: string;
+  errorCode?: string;
+  error?: string;
+}) {
+  if (!db) return;
+  const nowIso = new Date().toISOString();
+  try {
+    await db.prepare(
+      `UPDATE gmail_sender_credentials
+       SET last_send_status = ?,
+           last_send_at = CASE WHEN ? != 'SENDING' THEN ? ELSE last_send_at END,
+           last_message_id = COALESCE(?, last_message_id),
+           last_error_code = ?,
+           last_error = ?,
+           updated_at = ?
+       WHERE id = 'primary'`
+    ).bind(
+      params.sendStatus,
+      params.sendStatus,
+      nowIso,
+      params.messageId || null,
+      params.errorCode || null,
+      params.error ? params.error.slice(0, 240) : null,
+      nowIso
+    ).run();
+  } catch {
+    // ignore
+  }
+}
+
+async function getWorkerGmailAccessToken(env: Env, db: any): Promise<
+  | { ok: true; accessToken: string; senderEmail: string; source: 'db_oauth' | 'env_refresh_token' }
+  | { ok: false; configured: boolean; status: number; errorCode: string; error: string; connectionState: GmailConnectionState }
+> {
+  const clientId = env.GMAIL_CLIENT_ID?.trim() || '';
+  const clientSecret = env.GMAIL_CLIENT_SECRET?.trim() || '';
+  const clientConfigured = Boolean(clientId && isValidGoogleOAuthClientId(clientId) && clientSecret);
+
+  let credRow: any = null;
+  if (db) {
+    try {
+      credRow = await db.prepare("SELECT * FROM gmail_sender_credentials WHERE id = 'primary' LIMIT 1").first();
+    } catch {
+      credRow = null;
+    }
+  }
+
+  if (credRow && (credRow.connection_status === 'TOKEN_EXPIRED' || credRow.connection_status === 'ACCESS_REVOKED')) {
+    return {
+      ok: false,
+      configured: true,
+      status: credRow.connection_status === 'ACCESS_REVOKED' ? 403 : 401,
+      errorCode: credRow.last_error_code || (credRow.connection_status === 'ACCESS_REVOKED' ? 'GMAIL_ACCESS_REVOKED' : 'GMAIL_TOKEN_EXPIRED'),
+      error: credRow.last_error || `Gmail OAuth sender status is ${credRow.connection_status}. Reconnect ${ADMIN_DESIGNATED_GMAIL_SENDER} from Admin Command Center.`,
+      connectionState: credRow.connection_status
+    };
+  }
+
+  if (credRow && credRow.connection_status === 'CONNECTED' && credRow.encrypted_refresh_token) {
+    if (!clientConfigured) {
+      return {
+        ok: false,
+        configured: true,
+        status: 503,
+        errorCode: 'GMAIL_OAUTH_CLIENT_UNCONFIGURED',
+        error: 'GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET must be set to refresh stored Gmail OAuth credentials.',
+        connectionState: 'FAILED'
+      };
+    }
+    const keyCheck = tryGetWorkerGmailKeyRing(env);
+    if (!keyCheck.ok) {
+      return {
+        ok: false,
+        configured: true,
+        status: 503,
+        errorCode: keyCheck.code,
+        error: keyCheck.message,
+        connectionState: 'FAILED'
+      };
+    }
+    const keyRing = keyCheck.ring;
+
+    if (credRow.encrypted_access_token && credRow.access_token_expires_at) {
+      const expiresMs = new Date(credRow.access_token_expires_at).getTime();
+      if (Number.isFinite(expiresMs) && expiresMs > Date.now() + 60_000) {
+        try {
+          const cached = await decryptGmailSecret(credRow.encrypted_access_token, keyRing);
+          if (cached) {
+            return {
+              ok: true,
+              accessToken: cached,
+              senderEmail: credRow.sender_email || ADMIN_DESIGNATED_GMAIL_SENDER,
+              source: 'db_oauth'
+            };
+          }
+        } catch {
+          // fall through to refresh
+        }
+      }
+    }
+
+    let refreshToken = '';
+    let rotatedRefreshCipher: string | null = null;
+    try {
+      refreshToken = await decryptGmailSecret(credRow.encrypted_refresh_token, keyRing);
+      const rotated = await rotateEncryptedGmailSecret(credRow.encrypted_refresh_token, keyRing);
+      if (rotated.rotated) {
+        rotatedRefreshCipher = rotated.ciphertext;
+      }
+    } catch (err: any) {
+      await markGmailConnectionErrorWeb(db, {
+        connectionState: 'FAILED',
+        errorCode: 'GMAIL_TOKEN_DECRYPT_FAILED',
+        error: err?.message || 'Unable to decrypt stored Gmail refresh token.'
+      });
+      return {
+        ok: false,
+        configured: true,
+        status: 500,
+        errorCode: 'GMAIL_TOKEN_DECRYPT_FAILED',
+        error: 'Stored Gmail refresh token could not be decrypted. Reconnect Gmail Sender.',
+        connectionState: 'FAILED'
+      };
+    }
+
+    try {
+      const tokRes = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          refresh_token: refreshToken,
+          grant_type: 'refresh_token'
+        }).toString()
+      });
+      const tokJson: any = await tokRes.json().catch(() => ({}));
+      if (!tokRes.ok || !tokJson?.access_token) {
+        const oauthErr = String(tokJson?.error || '');
+        const msg = tokJson?.error_description || oauthErr || `Google OAuth refresh failed (HTTP ${tokRes.status}).`;
+        const isRevoked = oauthErr === 'unauthorized_client' || oauthErr === 'invalid_grant' && msg.toLowerCase().includes('revoked') || tokRes.status === 403 || msg.toLowerCase().includes('revoked');
+        const nextState: GmailConnectionState = isRevoked ? 'ACCESS_REVOKED' : 'TOKEN_EXPIRED';
+        const errCode = isRevoked ? 'GMAIL_ACCESS_REVOKED' : 'GMAIL_TOKEN_EXPIRED';
+        await markGmailConnectionErrorWeb(db, { connectionState: nextState, errorCode: errCode, error: msg });
+        return {
+          ok: false,
+          configured: true,
+          status: isRevoked ? 403 : 401,
+          errorCode: errCode,
+          error: msg,
+          connectionState: nextState
+        };
+      }
+
+      const newAccess = String(tokJson.access_token);
+      const encryptedAccess = await encryptGmailSecret(newAccess, keyRing);
+      const expiresIn = Number(tokJson.expires_in) > 0 ? Number(tokJson.expires_in) : 3500;
+      const expiresIso = new Date(Date.now() + expiresIn * 1000).toISOString();
+      await db.prepare(
+        `UPDATE gmail_sender_credentials
+         SET encrypted_access_token = ?, access_token_expires_at = ?,
+             encrypted_refresh_token = COALESCE(?, encrypted_refresh_token),
+             cipher_version = 'aes-256-gcm-v2',
+             last_error_code = NULL, last_error = NULL, updated_at = ?
+         WHERE id = 'primary'`
+      ).bind(encryptedAccess, expiresIso, rotatedRefreshCipher, new Date().toISOString()).run();
+
+      return {
+        ok: true,
+        accessToken: newAccess,
+        senderEmail: credRow.sender_email || ADMIN_DESIGNATED_GMAIL_SENDER,
+        source: 'db_oauth'
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        configured: true,
+        status: 502,
+        errorCode: 'GMAIL_OAUTH_NETWORK_ERROR',
+        error: err?.message || 'Network failure refreshing Gmail OAuth token.',
+        connectionState: 'CONNECTED'
+      };
+    }
+  }
+
+  const envRefresh = env.GMAIL_REFRESH_TOKEN?.trim();
+  if (clientConfigured && envRefresh) {
+    try {
+      const tokRes = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          refresh_token: envRefresh,
+          grant_type: 'refresh_token'
+        }).toString()
+      });
+      const tokJson: any = await tokRes.json().catch(() => ({}));
+      if (!tokRes.ok || !tokJson?.access_token) {
+        const msg = tokJson?.error_description || tokJson?.error || `Google OAuth refresh failed (HTTP ${tokRes.status}).`;
+        return {
+          ok: false,
+          configured: true,
+          status: 401,
+          errorCode: 'GMAIL_TOKEN_EXPIRED',
+          error: msg,
+          connectionState: 'TOKEN_EXPIRED'
+        };
+      }
+      return {
+        ok: true,
+        accessToken: String(tokJson.access_token),
+        senderEmail: env.GMAIL_SENDER_EMAIL?.trim() || ADMIN_DESIGNATED_GMAIL_SENDER,
+        source: 'env_refresh_token'
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        configured: true,
+        status: 502,
+        errorCode: 'GMAIL_OAUTH_NETWORK_ERROR',
+        error: err?.message || 'OAuth refresh failed',
+        connectionState: 'FAILED'
+      };
+    }
+  }
+
+  return {
+    ok: false,
+    configured: false,
+    status: 503,
+    errorCode: 'NOT_CONFIGURED',
+    error: 'Server Gmail OAuth sender is not configured.',
+    connectionState: 'NOT_CONFIGURED'
+  };
+}
+
+async function disconnectGmailSenderWeb(params: {
+  env: Env;
+  db: any;
+  adminUsername: string;
+  appOrigin: string;
+  jwtSecret: string;
+}) {
+  let revokedRemote = false;
+  let credRow: any = null;
+  try {
+    credRow = await params.db.prepare("SELECT * FROM gmail_sender_credentials WHERE id = 'primary' LIMIT 1").first();
+  } catch {
+    credRow = null;
+  }
+
+  if (credRow?.encrypted_refresh_token) {
+    try {
+      const keyCheck = tryGetWorkerGmailKeyRing(params.env);
+      if (keyCheck.ok) {
+        const refreshToken = await decryptGmailSecret(credRow.encrypted_refresh_token, keyCheck.ring);
+        const revRes = await fetch('https://oauth2.googleapis.com/revoke', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ token: refreshToken }).toString()
+        });
+        revokedRemote = revRes.ok;
+      }
+    } catch {
+      revokedRemote = false;
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  await params.db.prepare("DELETE FROM gmail_sender_credentials WHERE id = 'primary'").run();
+  await params.db.prepare('UPDATE gmail_oauth_states SET consumed = 1, consumed_at = ? WHERE consumed = 0').bind(nowIso).run();
+
+  await logSecurityEvent(
+    params.db,
+    params.adminUsername,
+    '/api/system/email-config/gmail/disconnect',
+    10,
+    'ALLOWED',
+    `[GMAIL SENDER DISCONNECTED] Administrator [${params.adminUsername}] disconnected and wiped stored Gmail OAuth sender tokens (remoteRevoke=${revokedRemote}).`,
+    0.9,
+    'ADMIN_GMAIL_OAUTH_DISCONNECTED',
+    params.jwtSecret,
+    params.env
+  );
+
+  return {
+    success: true,
+    status: 200,
+    revokedRemote,
+    gmailSender: await getGmailSenderStatusWeb(params.env, params.db, params.appOrigin)
+  };
+}
+
+async function getEmailProviderStatusWeb(env: Env, gmailSenderOverride?: any) {
   const resendConfigured = Boolean(env.RESEND_API_KEY?.trim());
   const parsedFrom = parseAndValidateEmailFromWeb(env.EMAIL_FROM);
   const emailFromConfigured = Boolean(parsedFrom.valid && parsedFrom.formattedFrom);
-  const gmailServerOAuthConfigured = Boolean(
-    env.GMAIL_REFRESH_TOKEN?.trim() && env.GMAIL_CLIENT_ID?.trim() && env.GMAIL_CLIENT_SECRET?.trim()
-  );
-  const configuredProvider = resendConfigured
-    ? 'resend'
-    : gmailServerOAuthConfigured
+  const gmailServerOAuthConfigured = Boolean(gmailSenderOverride?.connected);
+  const configuredProvider = gmailServerOAuthConfigured
     ? 'gmail_oauth2_server'
+    : resendConfigured
+    ? 'resend'
     : 'client_oauth_bridge_required';
 
-  const domainVerificationStatus = resendConfigured
+  const domainVerificationStatus = gmailServerOAuthConfigured
+    ? 'verified'
+    : resendConfigured
     ? emailFromConfigured
       ? 'verified'
       : 'missing_email_from'
     : 'not_configured';
 
   return {
-    configured: (resendConfigured && emailFromConfigured) || gmailServerOAuthConfigured,
-    provider: resendConfigured ? 'resend' : gmailServerOAuthConfigured ? 'gmail_server_oauth' : 'unconfigured',
+    configured: gmailServerOAuthConfigured || (resendConfigured && emailFromConfigured),
+    provider: gmailServerOAuthConfigured ? 'gmail_server_oauth' : resendConfigured ? 'resend' : 'unconfigured',
     configuredProvider,
     resendConfigured,
     emailFromConfigured,
-    sendingDomain: parsedFrom.domain || null,
-    domainVerified: resendConfigured && emailFromConfigured,
+    sendingDomain: gmailServerOAuthConfigured ? 'gmail.com' : parsedFrom.domain || null,
+    domainVerified: gmailServerOAuthConfigured || (resendConfigured && emailFromConfigured),
     domainVerificationStatus,
     gmailServerOAuthConfigured,
-    senderAddress: parsedFrom.address || env.EMAIL_FROM?.trim() || env.GMAIL_SENDER_EMAIL?.trim() || 'security-noreply@zerotrust.local',
+    senderAddress: gmailServerOAuthConfigured
+      ? gmailSenderOverride?.connectedEmail || ADMIN_DESIGNATED_GMAIL_SENDER
+      : parsedFrom.address || env.EMAIL_FROM?.trim() || env.GMAIL_SENDER_EMAIL?.trim() || 'security-noreply@zerotrust.local',
+    ...(gmailSenderOverride ? { gmailSender: gmailSenderOverride } : {}),
     ...(!resendConfigured && !gmailServerOAuthConfigured
-      ? { reason: 'No server email provider secret is configured (RESEND_API_KEY + EMAIL_FROM, or GMAIL_REFRESH_TOKEN). Set Worker secrets or authorize an approved Google OAuth sender bridge.' }
-      : resendConfigured && !emailFromConfigured
+      ? { reason: 'No server email provider secret is configured (connect Gmail OAuth sender, or set RESEND_API_KEY + EMAIL_FROM).' }
+      : !gmailServerOAuthConfigured && resendConfigured && !emailFromConfigured
       ? { reason: parsedFrom.error }
       : {})
   };
 }
 
-async function getLiveEmailProviderStatusWeb(env: Env) {
-  const base = getEmailProviderStatusWeb(env);
+async function getLiveEmailProviderStatusWeb(env: Env, db?: any, appOrigin?: string) {
+  const gmailSender = await getGmailSenderStatusWeb(env, db, appOrigin);
+  const base = await getEmailProviderStatusWeb(env, gmailSender);
+  if (gmailSender.connected) {
+    return {
+      ...base,
+      configured: true,
+      provider: 'gmail_server_oauth',
+      configuredProvider: 'gmail_oauth2_server',
+      domainVerified: true,
+      domainVerificationStatus: 'verified' as const,
+      gmailSender
+    };
+  }
   const resendKey = env.RESEND_API_KEY?.trim();
   const parsedFrom = parseAndValidateEmailFromWeb(env.EMAIL_FROM);
-  if (!resendKey) return base;
+  if (!resendKey) return { ...base, gmailSender };
   if (!parsedFrom.valid || !parsedFrom.domain) {
     return {
       ...base,
       configured: false,
       domainVerified: false,
-      domainVerificationStatus: 'missing_email_from' as const
+      domainVerificationStatus: 'missing_email_from' as const,
+      gmailSender
     };
   }
   const check = await verifyResendSendingDomainWeb(resendKey, parsedFrom.domain);
@@ -7311,7 +8630,8 @@ async function getLiveEmailProviderStatusWeb(env: Env) {
     ...base,
     configured: check.valid || base.gmailServerOAuthConfigured,
     domainVerified: check.valid,
-    domainVerificationStatus: check.domainVerificationStatus
+    domainVerificationStatus: check.domainVerificationStatus,
+    gmailSender
   };
 }
 
@@ -7330,29 +8650,58 @@ async function recordWorkerDeliveryLog(db: any, entry: {
   errorCode?: string | null;
   errorDetail?: string | null;
   idempotencyKey?: string | null;
+  deliveryConfirmed?: boolean;
 }) {
   try {
     const id = `edl_${Date.now().toString(36)}_${generateRandomHex(4)}`;
+    const dbPurpose =
+      entry.purpose === 'APPROVAL_NOTIFICATION' ||
+      entry.purpose === 'EMAIL_REQUEST_APPROVED' ||
+      entry.purpose === 'EMAIL_REQUEST_REJECTED'
+        ? 'OWNERSHIP_VERIFICATION'
+        : entry.purpose;
     const combinedErr = entry.errorCode || entry.errorDetail
       ? `${entry.errorCode ? `[${entry.errorCode}] ` : ''}${entry.errorDetail || ''}`.replace(/\b\d{6}\b/g, '[REDACTED_OTP]').slice(0, 220)
       : null;
-    await db.prepare(
-      `INSERT INTO email_delivery_records (
-        id, user_id, username, recipient_email, purpose, provider, provider_message_id, delivery_status, error_detail, idempotency_key, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(
-      id,
-      entry.userId || null,
-      entry.username || 'system',
-      entry.recipientEmail,
-      entry.purpose,
-      entry.provider,
-      entry.providerMessageId || null,
-      entry.deliveryStatus,
-      combinedErr,
-      entry.idempotencyKey || null,
-      new Date().toISOString()
-    ).run();
+    try {
+      await db.prepare(
+        `INSERT INTO email_delivery_records (
+          id, user_id, username, recipient_email, purpose, provider, provider_message_id, delivery_status, error_code, error_detail, idempotency_key, delivery_confirmed, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        id,
+        entry.userId || null,
+        entry.username || 'system',
+        entry.recipientEmail,
+        dbPurpose,
+        entry.provider,
+        entry.providerMessageId || null,
+        entry.deliveryStatus,
+        entry.errorCode || null,
+        combinedErr,
+        entry.idempotencyKey || null,
+        entry.deliveryConfirmed ? 1 : 0,
+        new Date().toISOString()
+      ).run();
+    } catch {
+      await db.prepare(
+        `INSERT INTO email_delivery_records (
+          id, user_id, username, recipient_email, purpose, provider, provider_message_id, delivery_status, error_detail, idempotency_key, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        id,
+        entry.userId || null,
+        entry.username || 'system',
+        entry.recipientEmail,
+        dbPurpose,
+        entry.provider,
+        entry.providerMessageId || null,
+        entry.deliveryStatus,
+        combinedErr,
+        entry.idempotencyKey || null,
+        new Date().toISOString()
+      ).run();
+    }
   } catch {
     // non-fatal
   }
@@ -7377,14 +8726,183 @@ async function sendWorkerEmail(params: {
   providerErrorCode?: string;
   retryAfterSeconds?: number;
   error?: string;
+  deliveryLifecycleState?: GmailDeliveryLifecycleState;
 }> {
   const emailCheck = normalizeAndValidateEmailWeb(params.to);
   if (!emailCheck.valid || !emailCheck.normalized) {
-    return { success: false, status: 400, provider: 'validation', error: emailCheck.error || 'Invalid recipient email.' };
+    return {
+      success: false,
+      status: 400,
+      provider: 'validation',
+      error: emailCheck.error || 'Invalid recipient email.',
+      deliveryLifecycleState: 'FAILED'
+    };
   }
   const to = emailCheck.normalized;
 
+  // 1. Primary: Connected Server-Side Gmail OAuth Sender (DB encrypted or env refresh token)
+  const gmailAuth = await getWorkerGmailAccessToken(params.env, params.db);
   const resendKey = params.env.RESEND_API_KEY?.trim();
+
+  if (gmailAuth.ok) {
+    if (gmailAuth.source === 'db_oauth') {
+      await updateGmailSendLifecycleWeb(params.db, { sendStatus: 'SENDING' });
+    }
+    const cleanSubject = params.subject.replace(/[\r\n]+/g, ' ').replace(/[^\x20-\x7E]/g, '').trim();
+    const mime = `From: "Zero-Trust Security" <${gmailAuth.senderEmail}>\r\nTo: ${to}\r\nSubject: ${cleanSubject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset="UTF-8"\r\n\r\n${params.textBody}`;
+    const raw = base64UrlEncodeUtf8Web(mime);
+
+    try {
+      const gRes = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${gmailAuth.accessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ raw })
+      });
+      const gJson: any = await gRes.json().catch(() => ({}));
+
+      if (gRes.status === 401 || gRes.status === 403) {
+        const msg = gJson?.error?.message || `Gmail API rejected credentials (HTTP ${gRes.status}).`;
+        const isRevoked = gRes.status === 403 || msg.toLowerCase().includes('revoked') || msg.toLowerCase().includes('insufficient');
+        const nextState: GmailConnectionState = isRevoked ? 'ACCESS_REVOKED' : 'TOKEN_EXPIRED';
+        const errCode = isRevoked ? 'GMAIL_ACCESS_REVOKED' : 'GMAIL_TOKEN_EXPIRED';
+        if (gmailAuth.source === 'db_oauth') {
+          await markGmailConnectionErrorWeb(params.db, { connectionState: nextState, errorCode: errCode, error: msg });
+        }
+        await recordWorkerDeliveryLog(params.db, {
+          userId: params.userId,
+          username: params.username,
+          recipientEmail: to,
+          purpose: params.purpose,
+          provider: 'gmail_oauth2_server',
+          deliveryStatus: 'FAILED',
+          errorCode: errCode,
+          errorDetail: msg,
+          idempotencyKey: params.idempotencyKey
+        });
+        return {
+          success: false,
+          status: gRes.status,
+          provider: 'gmail_oauth2_server',
+          providerErrorCode: errCode,
+          error: msg,
+          deliveryLifecycleState: nextState
+        };
+      }
+
+      if (!gRes.ok || !gJson?.id) {
+        const errMsg = gJson?.error?.message || `Gmail API returned HTTP ${gRes.status}`;
+        if (gmailAuth.source === 'db_oauth') {
+          await updateGmailSendLifecycleWeb(params.db, {
+            sendStatus: 'FAILED',
+            errorCode: `GMAIL_${gRes.status}`,
+            error: errMsg
+          });
+        }
+        await recordWorkerDeliveryLog(params.db, {
+          userId: params.userId,
+          username: params.username,
+          recipientEmail: to,
+          purpose: params.purpose,
+          provider: 'gmail_oauth2_server',
+          deliveryStatus: 'FAILED',
+          errorCode: `GMAIL_${gRes.status}`,
+          errorDetail: errMsg,
+          idempotencyKey: params.idempotencyKey
+        });
+        return {
+          success: false,
+          status: 502,
+          provider: 'gmail_oauth2_server',
+          providerErrorCode: `GMAIL_${gRes.status}`,
+          error: errMsg,
+          deliveryLifecycleState: 'FAILED'
+        };
+      }
+
+      const msgId = String(gJson.id);
+      if (gmailAuth.source === 'db_oauth') {
+        await updateGmailSendLifecycleWeb(params.db, { sendStatus: 'PROVIDER_ACCEPTED', messageId: msgId });
+      }
+      await recordWorkerDeliveryLog(params.db, {
+        userId: params.userId,
+        username: params.username,
+        recipientEmail: to,
+        purpose: params.purpose,
+        provider: 'gmail_oauth2_server',
+        providerMessageId: msgId,
+        deliveryStatus: 'SENT',
+        idempotencyKey: params.idempotencyKey
+      });
+      return {
+        success: true,
+        status: 200,
+        provider: 'gmail_oauth2_server',
+        providerMessageId: msgId,
+        deliveryLifecycleState: 'PROVIDER_ACCEPTED'
+      };
+    } catch (err: any) {
+      const msg = err?.message || 'Gmail API network error';
+      if (gmailAuth.source === 'db_oauth') {
+        await updateGmailSendLifecycleWeb(params.db, {
+          sendStatus: 'FAILED',
+          errorCode: 'GMAIL_NETWORK_ERROR',
+          error: msg
+        });
+      }
+      await recordWorkerDeliveryLog(params.db, {
+        userId: params.userId,
+        username: params.username,
+        recipientEmail: to,
+        purpose: params.purpose,
+        provider: 'gmail_oauth2_server',
+        deliveryStatus: 'FAILED',
+        errorCode: 'GMAIL_NETWORK_ERROR',
+        errorDetail: msg,
+        idempotencyKey: params.idempotencyKey
+      });
+      return {
+        success: false,
+        status: 502,
+        provider: 'gmail_oauth2_server',
+        providerErrorCode: 'GMAIL_NETWORK_ERROR',
+        error: msg,
+        deliveryLifecycleState: 'FAILED'
+      };
+    }
+  } else if (!gmailAuth.ok && 'configured' in gmailAuth && gmailAuth.configured && !resendKey && !params.transientGmailAccessToken?.trim()) {
+    const gmailErr = gmailAuth as {
+      ok: false;
+      configured: boolean;
+      status: number;
+      errorCode: string;
+      error: string;
+      connectionState: GmailConnectionState;
+    };
+    await recordWorkerDeliveryLog(params.db, {
+      userId: params.userId,
+      username: params.username,
+      recipientEmail: to,
+      purpose: params.purpose,
+      provider: 'gmail_oauth2_server',
+      deliveryStatus: 'FAILED',
+      errorCode: gmailErr.errorCode,
+      errorDetail: gmailErr.error,
+      idempotencyKey: params.idempotencyKey
+    });
+    return {
+      success: false,
+      status: gmailErr.status,
+      provider: 'gmail_oauth2_server',
+      providerErrorCode: gmailErr.errorCode,
+      error: gmailErr.error,
+      deliveryLifecycleState: gmailErr.connectionState
+    };
+  }
+
+  // 2. Fallback: Resend API with verified sending domain
   if (resendKey) {
     const parsedFrom = parseAndValidateEmailFromWeb(params.env.EMAIL_FROM);
     if (!parsedFrom.valid || !parsedFrom.formattedFrom || !parsedFrom.domain) {
@@ -7405,7 +8923,8 @@ async function sendWorkerEmail(params: {
         status: 503,
         provider: 'resend',
         providerErrorCode: 'EMAIL_FROM_UNVERIFIED_OR_MISSING',
-        error: msg
+        error: msg,
+        deliveryLifecycleState: 'FAILED'
       };
     }
 
@@ -7428,7 +8947,8 @@ async function sendWorkerEmail(params: {
         status: domainCheck.status,
         provider: 'resend',
         providerErrorCode: domainCheck.errorCode || 'RESEND_DOMAIN_NOT_VERIFIED',
-        error: errMsg
+        error: errMsg,
+        deliveryLifecycleState: 'FAILED'
       };
     }
 
@@ -7490,7 +9010,8 @@ async function sendWorkerEmail(params: {
           provider: 'resend',
           providerErrorCode,
           ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
-          error: errMsg
+          error: errMsg,
+          deliveryLifecycleState: 'FAILED'
         };
       }
       await recordWorkerDeliveryLog(params.db, {
@@ -7503,7 +9024,13 @@ async function sendWorkerEmail(params: {
         deliveryStatus: 'SENT',
         idempotencyKey: params.idempotencyKey
       });
-      return { success: true, status: 200, provider: 'resend', providerMessageId: String(json.id) };
+      return {
+        success: true,
+        status: 200,
+        provider: 'resend',
+        providerMessageId: String(json.id),
+        deliveryLifecycleState: 'PROVIDER_ACCEPTED'
+      };
     } catch (err: any) {
       const msg = err?.message || 'Resend network error';
       await recordWorkerDeliveryLog(params.db, {
@@ -7517,55 +9044,21 @@ async function sendWorkerEmail(params: {
         errorDetail: msg,
         idempotencyKey: params.idempotencyKey
       });
-      return { success: false, status: 502, provider: 'resend', providerErrorCode: 'RESEND_NETWORK_ERROR', error: msg };
+      return {
+        success: false,
+        status: 502,
+        provider: 'resend',
+        providerErrorCode: 'RESEND_NETWORK_ERROR',
+        error: msg,
+        deliveryLifecycleState: 'FAILED'
+      };
     }
   }
 
-  let gmailAccessToken = '';
-  let gmailProvider = 'gmail_api_oauth';
-
-  const refreshToken = params.env.GMAIL_REFRESH_TOKEN?.trim();
-  const clientId = params.env.GMAIL_CLIENT_ID?.trim();
-  const clientSecret = params.env.GMAIL_CLIENT_SECRET?.trim();
-
-  if (refreshToken && clientId && clientSecret) {
-    gmailProvider = 'gmail_server_oauth';
-    try {
-      const tokRes = await fetch('https://oauth2.googleapis.com/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-          client_id: clientId,
-          client_secret: clientSecret,
-          refresh_token: refreshToken,
-          grant_type: 'refresh_token'
-        }).toString()
-      });
-      const tokJson: any = await tokRes.json().catch(() => ({}));
-      if (!tokRes.ok || !tokJson?.access_token) {
-        const errMsg = tokJson?.error_description || tokJson?.error || `OAuth token refresh failed (${tokRes.status})`;
-        await recordWorkerDeliveryLog(params.db, {
-          userId: params.userId,
-          username: params.username,
-          recipientEmail: to,
-          purpose: params.purpose,
-          provider: gmailProvider,
-          deliveryStatus: 'FAILED',
-          errorCode: 'GMAIL_OAUTH_REFRESH_FAILED',
-          errorDetail: errMsg
-        });
-        return { success: false, status: 502, provider: gmailProvider, providerErrorCode: 'GMAIL_OAUTH_REFRESH_FAILED', error: errMsg };
-      }
-      gmailAccessToken = String(tokJson.access_token);
-    } catch (err: any) {
-      return { success: false, status: 502, provider: gmailProvider, providerErrorCode: 'GMAIL_OAUTH_NETWORK_ERROR', error: err?.message || 'OAuth refresh failed' };
-    }
-  } else if (params.transientGmailAccessToken?.trim()) {
-    gmailAccessToken = params.transientGmailAccessToken.trim();
-    gmailProvider = 'gmail_oauth_bridge';
-  }
-
+  // 3. Transient X-Gmail-Access-Token fallback bridge
+  const gmailAccessToken = params.transientGmailAccessToken?.trim() || '';
   if (gmailAccessToken) {
+    const gmailProvider = 'gmail_oauth_bridge';
     const cleanSubject = params.subject.replace(/[\r\n]+/g, ' ').replace(/[^\x20-\x7E]/g, '').trim();
     const senderHeader = params.env.GMAIL_SENDER_EMAIL?.trim() ? `From: ${params.env.GMAIL_SENDER_EMAIL.trim()}\r\n` : '';
     const mime = `${senderHeader}To: ${to}\r\nSubject: ${cleanSubject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset="UTF-8"\r\n\r\n${params.textBody}`;
@@ -7597,7 +9090,8 @@ async function sendWorkerEmail(params: {
           status: gRes.status === 401 || gRes.status === 403 ? gRes.status : 502,
           provider: gmailProvider,
           providerErrorCode: `GMAIL_${gRes.status}`,
-          error: errMsg
+          error: errMsg,
+          deliveryLifecycleState: gRes.status === 403 ? 'ACCESS_REVOKED' : gRes.status === 401 ? 'TOKEN_EXPIRED' : 'FAILED'
         };
       }
       await recordWorkerDeliveryLog(params.db, {
@@ -7609,7 +9103,13 @@ async function sendWorkerEmail(params: {
         providerMessageId: String(gJson.id),
         deliveryStatus: 'SENT'
       });
-      return { success: true, status: 200, provider: gmailProvider, providerMessageId: String(gJson.id) };
+      return {
+        success: true,
+        status: 200,
+        provider: gmailProvider,
+        providerMessageId: String(gJson.id),
+        deliveryLifecycleState: 'PROVIDER_ACCEPTED'
+      };
     } catch (err: any) {
       const msg = err?.message || 'Gmail API network error';
       await recordWorkerDeliveryLog(params.db, {
@@ -7622,12 +9122,19 @@ async function sendWorkerEmail(params: {
         errorCode: 'GMAIL_NETWORK_ERROR',
         errorDetail: msg
       });
-      return { success: false, status: 502, provider: gmailProvider, providerErrorCode: 'GMAIL_NETWORK_ERROR', error: msg };
+      return {
+        success: false,
+        status: 502,
+        provider: gmailProvider,
+        providerErrorCode: 'GMAIL_NETWORK_ERROR',
+        error: msg,
+        deliveryLifecycleState: 'FAILED'
+      };
     }
   }
 
-  const msg =
-    'Email delivery failed: No server email provider is configured (RESEND_API_KEY or GMAIL_REFRESH_TOKEN). Configure a server provider secret or connect an approved Google OAuth sender token.';
+  // 4. Fail-Closed Unconfigured
+  const msg = 'Email delivery failed: No server email provider is configured (Connect Gmail OAuth sender or configure RESEND_API_KEY + verified EMAIL_FROM).';
   await recordWorkerDeliveryLog(params.db, {
     userId: params.userId,
     username: params.username,
@@ -7635,16 +9142,74 @@ async function sendWorkerEmail(params: {
     purpose: params.purpose,
     provider: 'unconfigured',
     deliveryStatus: 'FAILED',
-    errorCode: 'EMAIL_PROVIDER_UNCONFIGURED',
+    errorCode: 'EMAIL_PROVIDER_NOT_CONFIGURED',
     errorDetail: msg
   });
   return {
     success: false,
     status: 503,
     provider: 'unconfigured',
-    providerErrorCode: 'EMAIL_PROVIDER_UNCONFIGURED',
-    error: msg
+    providerErrorCode: 'EMAIL_PROVIDER_NOT_CONFIGURED',
+    error: msg,
+    deliveryLifecycleState: 'NOT_CONFIGURED'
   };
+}
+
+async function notifyWorkerEmailReviewDecision(params: {
+  env: Env;
+  db: any;
+  userId: string;
+  username: string;
+  targetEmail: string;
+  decision: 'APPROVED' | 'REJECTED';
+  reviewedBy: string;
+  expiresAt?: string | null;
+  reason?: string | null;
+  requestId: string;
+}): Promise<{ sent: boolean; provider?: string; error?: string }> {
+  try {
+    const subject =
+      params.decision === 'APPROVED'
+        ? `[Zero-Trust Security] Personal Email MFA Approved (${params.username})`
+        : `[Zero-Trust Security] Email Association Request Rejected (${params.username})`;
+    const textBody =
+      params.decision === 'APPROVED'
+        ? [
+            'Zero-Trust Serverless Security Verification Framework',
+            '====================================================',
+            '',
+            `Account: ${params.username}`,
+            `Approved Email: ${params.targetEmail}`,
+            `Reviewed By: ${params.reviewedBy}`,
+            ...(params.expiresAt ? [`21-Day Cycle Valid Until (UTC): ${params.expiresAt}`] : []),
+            '',
+            'Your verified personal email has been approved for Email MFA sign-in codes.'
+          ].join('\r\n')
+        : [
+            'Zero-Trust Serverless Security Verification Framework',
+            '====================================================',
+            '',
+            `Account: ${params.username}`,
+            `Requested Email: ${params.targetEmail}`,
+            `Decision: REJECTED by ${params.reviewedBy}`,
+            `Reason: ${params.reason || 'Rejected by SecOps Administrator.'}`
+          ].join('\r\n');
+
+    const res = await sendWorkerEmail({
+      env: params.env,
+      db: params.db,
+      to: params.targetEmail,
+      subject,
+      textBody,
+      purpose: params.decision === 'APPROVED' ? 'EMAIL_REQUEST_APPROVED' : 'EMAIL_REQUEST_REJECTED',
+      userId: params.userId,
+      username: params.username,
+      idempotencyKey: `review_${params.decision.toLowerCase()}_${params.requestId}`
+    });
+    return { sent: res.success, provider: res.provider, error: res.error };
+  } catch (err: any) {
+    return { sent: false, error: err?.message || 'Review notification error' };
+  }
 }
 
 async function ensureAdminEmailConfigWorker(db: any) {

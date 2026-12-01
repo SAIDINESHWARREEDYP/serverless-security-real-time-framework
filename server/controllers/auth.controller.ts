@@ -324,7 +324,8 @@ export const authController = {
         provider: out.provider,
         providerErrorCode: out.providerErrorCode,
         maskedEmail: out.maskedEmail,
-        retryAfterSeconds: out.retryAfterSeconds
+        retryAfterSeconds: out.retryAfterSeconds,
+        deliveryLifecycleState: out.deliveryLifecycleState
       });
     }
 
@@ -337,6 +338,7 @@ export const authController = {
       expiresInSeconds: out.expiresInSeconds,
       cooldownSeconds: out.cooldownSeconds ?? 30,
       idempotentReplay: Boolean(out.idempotentReplay),
+      deliveryLifecycleState: out.deliveryLifecycleState,
       message: `Single-use 6-digit verification code accepted for delivery to ${out.maskedEmail}.`
     });
   },
@@ -444,10 +446,10 @@ export const authController = {
     });
   },
 
-  async getEmailProviderStatus(_req: Request, res: Response) {
+  async getEmailProviderStatus(req: Request, res: Response) {
     return res.json({
       success: true,
-      providerStatus: await getLiveEmailProviderStatus()
+      providerStatus: await getLiveEmailProviderStatus(getAppOrigin(req))
     });
   },
 

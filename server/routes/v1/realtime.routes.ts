@@ -1,10 +1,45 @@
 import { Router, Request, Response } from 'express';
 import { auditRepository } from '../../repositories/audit.repository.ts';
 
+const SENSITIVE_SSE_KEYS = new Set([
+  'email',
+  'auth_email',
+  'requested_email',
+  'target_email',
+  'recipient_email',
+  'token',
+  'access_token',
+  'refresh_token',
+  'encrypted_refresh_token',
+  'encrypted_access_token',
+  'mfa_secret',
+  'pending_secret',
+  'password',
+  'password_hash',
+  'password_salt',
+  'otp'
+]);
+
+export function sanitizeRealtimeEventPayload(value: any, depth = 0): any {
+  if (value === null || value === undefined) return value;
+  if (depth > 4) return undefined;
+  if (Array.isArray(value)) {
+    return value.slice(0, 50).map((item) => sanitizeRealtimeEventPayload(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (SENSITIVE_SSE_KEYS.has(k.toLowerCase())) continue;
+      out[k] = sanitizeRealtimeEventPayload(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
 const router = Router();
 
 router.get('/stream', (req: Request, res: Response) => {
-  // Set SSE Headers
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-transform',
@@ -13,16 +48,18 @@ router.get('/stream', (req: Request, res: Response) => {
   });
 
   const latestRows = auditRepository.getEvents(1, 0);
-  // Send initial handshake
+  const latestAuditId = latestRows[0]?.id || 0;
+  let seq = Number(latestAuditId) || 1;
+
   const initialPayload = JSON.stringify({
     type: 'CONNECTED',
     serverTime: new Date().toISOString(),
     connectionMode: 'SERVER_SENT_EVENTS',
     activeIncidents: auditRepository.getIncidents().length,
     totalAuditRecords: auditRepository.getTotalCount(),
-    latestAuditId: latestRows[0]?.id || 0
+    latestAuditId
   });
-  res.write(`data: ${initialPayload}\n\n`);
+  res.write(`id: ${seq}\ndata: ${initialPayload}\n\n`);
 
   let heartbeat: ReturnType<typeof setInterval>;
   let unsubscribe = () => {};
@@ -32,16 +69,16 @@ router.get('/stream', (req: Request, res: Response) => {
     unsubscribe();
   };
 
-  // Subscribe to live audit repository events
   unsubscribe = auditRepository.subscribe((event) => {
     try {
-      res.write(`data: ${JSON.stringify(event)}\n\n`);
+      seq += 1;
+      const sanitized = sanitizeRealtimeEventPayload(event);
+      res.write(`id: ${seq}\ndata: ${JSON.stringify(sanitized)}\n\n`);
     } catch {
       cleanup();
     }
   });
 
-  // Heartbeat every 15 seconds to keep connection alive
   heartbeat = setInterval(() => {
     try {
       res.write(`: heartbeat ${new Date().toISOString()}\n\n`);

@@ -594,6 +594,8 @@ export class PersistentSecurityDatabase {
       'admin_do_sessions',
       'admin_perimeter_config',
       'totp_enrollment_challenges',
+      'gmail_oauth_states',
+      'gmail_sender_credentials',
       'email_delivery_records',
       'email_mfa_challenges',
       'email_ownership_challenges',

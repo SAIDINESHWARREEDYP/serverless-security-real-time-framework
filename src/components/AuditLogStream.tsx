@@ -41,6 +41,7 @@ export const AuditLogStream: React.FC<AuditLogStreamProps> = ({
   const [streamViewMode, setStreamViewMode] = useState<'split' | 'timeline' | 'table'>('split');
   const [selectedTimelineLogId, setSelectedTimelineLogId] = useState<number | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [usernameFilter, setUsernameFilter] = useState('');
   const [filterVerdict, setFilterVerdict] = useState<'ALL' | 'ALLOWED' | 'BLOCKED'>('ALL');
   const [filterSeverity, setFilterSeverity] = useState<RiskSeverityFilter>('ALL');
   const [filterFunction, setFilterFunction] = useState<string>('ALL');
@@ -103,10 +104,12 @@ export const AuditLogStream: React.FC<AuditLogStreamProps> = ({
       // 4. Function Path filter
       if (filterFunction !== 'ALL' && log.requested_function !== filterFunction) return false;
 
-      // 5. Principal filter
+      // 5. Principal dropdown filter + dedicated Username search filter
       if (filterPrincipal !== 'ALL' && log.username !== filterPrincipal) return false;
+      const unameQ = usernameFilter.toLowerCase().trim();
+      if (unameQ && !log.username.toLowerCase().includes(unameQ)) return false;
 
-      // 6. Text search query
+      // 6. General text search query
       const q = searchQuery.toLowerCase().trim();
       if (q) {
         const matchesUsername = log.username.toLowerCase().includes(q);
@@ -121,7 +124,7 @@ export const AuditLogStream: React.FC<AuditLogStreamProps> = ({
 
       return true;
     });
-  }, [logs, filterVerdict, filterSeverity, minRiskThreshold, filterFunction, filterPrincipal, searchQuery]);
+  }, [logs, filterVerdict, filterSeverity, minRiskThreshold, filterFunction, filterPrincipal, usernameFilter, searchQuery]);
 
   const stats = useMemo(() => {
     const total = logs.length;
@@ -134,6 +137,7 @@ export const AuditLogStream: React.FC<AuditLogStreamProps> = ({
 
   const hasActiveFilters =
     searchQuery.trim() !== '' ||
+    usernameFilter.trim() !== '' ||
     filterVerdict !== 'ALL' ||
     filterSeverity !== 'ALL' ||
     filterFunction !== 'ALL' ||
@@ -142,6 +146,7 @@ export const AuditLogStream: React.FC<AuditLogStreamProps> = ({
 
   const handleResetFilters = () => {
     setSearchQuery('');
+    setUsernameFilter('');
     setFilterVerdict('ALL');
     setFilterSeverity('ALL');
     setFilterFunction('ALL');
@@ -216,6 +221,7 @@ export const AuditLogStream: React.FC<AuditLogStreamProps> = ({
           severity: filterSeverity,
           functionPath: filterFunction,
           principal: filterPrincipal,
+          usernameFilter: usernameFilter.trim() || null,
           minRiskThreshold,
           searchQuery: searchQuery.trim() || null
         },
@@ -591,13 +597,49 @@ export const AuditLogStream: React.FC<AuditLogStreamProps> = ({
 
       {/* 4. Filter & Search Controls Bar */}
       <div className="space-y-2 mb-3">
-        <div className="flex flex-col sm:flex-row gap-2">
+        <div className="flex flex-col lg:flex-row gap-2">
+          {/* Dedicated Username Search Input */}
+          <div className="relative lg:w-64 shrink-0">
+            <UserCheck className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+            <input
+              type="text"
+              aria-label="Filter logs by username"
+              data-testid="audit-filter-username"
+              list="audit-username-suggestions"
+              placeholder="Filter by username..."
+              value={usernameFilter}
+              onChange={(e) => setUsernameFilter(e.target.value)}
+              className={`w-full pl-8 pr-8 py-1.5 border text-xs rounded-lg focus:outline-none ${
+                isLight
+                  ? 'bg-white border-slate-300 text-slate-900 focus:border-sky-600'
+                  : 'bg-[#090d16] border-slate-800 text-white focus:border-[#00d2ff]'
+              }`}
+            />
+            <datalist id="audit-username-suggestions">
+              {uniquePrincipals.map((pr) => (
+                <option key={pr} value={pr} />
+              ))}
+            </datalist>
+            {usernameFilter && (
+              <button
+                type="button"
+                aria-label="Clear username filter"
+                onClick={() => setUsernameFilter('')}
+                className={`absolute right-2.5 top-2.5 cursor-pointer ${isLight ? 'text-slate-400 hover:text-slate-800' : 'text-slate-500 hover:text-white'}`}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
           {/* Text Search Field */}
           <div className="relative flex-1">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
             <input
               type="text"
-              placeholder="Search principal, function route, risk score or heuristic reason..."
+              aria-label="Search audit logs"
+              data-testid="audit-filter-search"
+              placeholder="Search function route, risk score or heuristic reason..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className={`w-full pl-8 pr-8 py-1.5 border text-xs rounded-lg focus:outline-none ${
@@ -608,39 +650,48 @@ export const AuditLogStream: React.FC<AuditLogStreamProps> = ({
             />
             {searchQuery && (
               <button
+                type="button"
+                aria-label="Clear search query"
                 onClick={() => setSearchQuery('')}
-                className={`absolute right-2.5 top-2.5 ${isLight ? 'text-slate-400 hover:text-slate-800' : 'text-slate-500 hover:text-white'}`}
+                className={`absolute right-2.5 top-2.5 cursor-pointer ${isLight ? 'text-slate-400 hover:text-slate-800' : 'text-slate-500 hover:text-white'}`}
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             )}
           </div>
 
-          {/* Verdict Filter Buttons */}
-          <div className="flex items-center gap-1 text-xs">
-            <span className="text-[10px] text-slate-500 uppercase mr-1 hidden md:inline">Verdict:</span>
-            {(['ALL', 'ALLOWED', 'BLOCKED'] as const).map((v) => (
-              <button
-                key={v}
-                onClick={() => setFilterVerdict(v)}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
-                  filterVerdict === v
-                    ? v === 'ALLOWED'
-                      ? (isLight ? 'bg-emerald-100 border-emerald-500 text-emerald-800' : 'bg-[#00ff87]/20 border-[#00ff87] text-[#00ff87]')
-                      : v === 'BLOCKED'
-                      ? (isLight ? 'bg-rose-100 border-rose-500 text-rose-800' : 'bg-[#ff4a6b]/20 border-[#ff4a6b] text-[#ff4a6b]')
-                      : (isLight ? 'bg-sky-100 border-sky-500 text-sky-800' : 'bg-[#00d2ff]/20 border-[#00d2ff] text-[#00d2ff]')
-                    : (isLight ? 'bg-white border-slate-200 text-slate-700 hover:border-slate-300' : 'bg-[#090d16] border-slate-800 text-slate-400 hover:border-slate-600')
-                }`}
-              >
-                {v}
-              </button>
-            ))}
+          {/* Verdict / Status Filter Buttons (ALL vs ALLOWED vs BLOCKED) */}
+          <div className="flex items-center gap-1 text-xs flex-wrap" role="group" aria-label="Filter logs by status">
+            <span className="text-[10px] text-slate-500 uppercase mr-1 hidden md:inline">Status:</span>
+            {(['ALL', 'ALLOWED', 'BLOCKED'] as const).map((v) => {
+              const count = v === 'ALL' ? stats.total : v === 'ALLOWED' ? stats.allowed : stats.blocked;
+              return (
+                <button
+                  key={v}
+                  type="button"
+                  data-testid={`audit-filter-status-${v.toLowerCase()}`}
+                  aria-pressed={filterVerdict === v}
+                  onClick={() => setFilterVerdict(v)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer tabular-nums ${
+                    filterVerdict === v
+                      ? v === 'ALLOWED'
+                        ? (isLight ? 'bg-emerald-100 border-emerald-500 text-emerald-800' : 'bg-[#00ff87]/20 border-[#00ff87] text-[#00ff87]')
+                        : v === 'BLOCKED'
+                        ? (isLight ? 'bg-rose-100 border-rose-500 text-rose-800' : 'bg-[#ff4a6b]/20 border-[#ff4a6b] text-[#ff4a6b]')
+                        : (isLight ? 'bg-sky-100 border-sky-500 text-sky-800' : 'bg-[#00d2ff]/20 border-[#00d2ff] text-[#00d2ff]')
+                      : (isLight ? 'bg-white border-slate-200 text-slate-700 hover:border-slate-300' : 'bg-[#090d16] border-slate-800 text-slate-400 hover:border-slate-600')
+                  }`}
+                >
+                  {v} ({count})
+                </button>
+              );
+            })}
 
             {/* Toggle Advanced Filters */}
             <button
+              type="button"
               onClick={() => setShowAdvancedFilters(!showAdvancedFilters)}
-              className={`px-2.5 py-1 rounded-lg border text-[11px] flex items-center gap-1 transition-colors ${
+              className={`px-2.5 py-1 rounded-lg border text-[11px] flex items-center gap-1 transition-colors cursor-pointer ${
                 showAdvancedFilters || hasActiveFilters
                   ? (isLight ? 'bg-blue-100 border-blue-400 text-blue-800' : 'bg-blue-500/20 border-blue-500 text-blue-300')
                   : (isLight ? 'bg-white border-slate-200 text-slate-600 hover:text-slate-900' : 'bg-[#090d16] border-slate-800 text-slate-400 hover:text-white')
@@ -729,6 +780,11 @@ export const AuditLogStream: React.FC<AuditLogStreamProps> = ({
           }`}>
             <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
               <span className="text-slate-500">Active Filters:</span>
+              {usernameFilter.trim() && (
+                <span className={`px-1.5 py-0.5 rounded border ${isLight ? 'bg-cyan-50 text-cyan-800 border-cyan-200' : 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'}`}>
+                  Username: "{usernameFilter.trim()}"
+                </span>
+              )}
               {searchQuery && (
                 <span className={`px-1.5 py-0.5 rounded border ${isLight ? 'bg-blue-50 text-blue-700 border-blue-200' : 'bg-blue-500/15 text-blue-300 border-blue-500/30'}`}>
                   Search: "{searchQuery}"
@@ -736,7 +792,7 @@ export const AuditLogStream: React.FC<AuditLogStreamProps> = ({
               )}
               {filterVerdict !== 'ALL' && (
                 <span className={`px-1.5 py-0.5 rounded border ${isLight ? 'bg-slate-100 text-slate-700 border-slate-300' : 'bg-slate-800 text-slate-300 border-slate-700'}`}>
-                  Verdict: {filterVerdict}
+                  Status: {filterVerdict}
                 </span>
               )}
               {filterSeverity !== 'ALL' && (
@@ -873,9 +929,13 @@ export const AuditLogStream: React.FC<AuditLogStreamProps> = ({
                     </td>
                     <td className={`p-3 font-semibold whitespace-nowrap ${isLight ? 'text-slate-900' : 'text-white'}`}>
                       <button
-                        onClick={() => setFilterPrincipal(item.username)}
-                        className={`transition-colors ${isLight ? 'hover:text-sky-700' : 'hover:text-[#00d2ff]'}`}
-                        title={`Filter by principal: ${item.username}`}
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setUsernameFilter(item.username);
+                        }}
+                        className={`transition-colors cursor-pointer ${isLight ? 'hover:text-sky-700' : 'hover:text-[#00d2ff]'}`}
+                        title={`Filter by username: ${item.username}`}
                       >
                         {item.username}
                       </button>

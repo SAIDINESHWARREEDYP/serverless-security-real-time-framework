@@ -8,12 +8,40 @@ import {
   type Auth,
   type User as FirebaseUser
 } from 'firebase/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
 
 export const GMAIL_SCOPES = ['https://www.googleapis.com/auth/gmail.send'] as const;
 export const ADMIN_DESIGNATED_EMAIL = 'saidineshreddyp255@gmail.com';
 /** @deprecated Kept strictly for legacy symbol compatibility; NEVER use as ordinary user destination */
 export const DEFAULT_RECOVERY_GMAIL = ADMIN_DESIGNATED_EMAIL;
+
+function readPublicEnv(viteReader: () => string | undefined, nodeEnvKey: string): string {
+  try {
+    const val = viteReader();
+    if (typeof val === 'string' && val.trim()) return val.trim();
+  } catch {
+    // import.meta.env is undefined in pure Node tsx test runtime
+  }
+  if (typeof process !== 'undefined' && process.env && typeof process.env[nodeEnvKey] === 'string') {
+    return process.env[nodeEnvKey]!.trim();
+  }
+  return '';
+}
+
+export function getFirebaseClientConfigFromEnv() {
+  return {
+    apiKey: readPublicEnv(() => import.meta.env?.VITE_FIREBASE_API_KEY, 'VITE_FIREBASE_API_KEY'),
+    authDomain: readPublicEnv(() => import.meta.env?.VITE_FIREBASE_AUTH_DOMAIN, 'VITE_FIREBASE_AUTH_DOMAIN'),
+    projectId: readPublicEnv(() => import.meta.env?.VITE_FIREBASE_PROJECT_ID, 'VITE_FIREBASE_PROJECT_ID'),
+    storageBucket: readPublicEnv(() => import.meta.env?.VITE_FIREBASE_STORAGE_BUCKET, 'VITE_FIREBASE_STORAGE_BUCKET'),
+    messagingSenderId: readPublicEnv(() => import.meta.env?.VITE_FIREBASE_MESSAGING_SENDER_ID, 'VITE_FIREBASE_MESSAGING_SENDER_ID'),
+    appId: readPublicEnv(() => import.meta.env?.VITE_FIREBASE_APP_ID, 'VITE_FIREBASE_APP_ID'),
+    oAuthClientId: readPublicEnv(() => import.meta.env?.VITE_GOOGLE_OAUTH_CLIENT_ID, 'VITE_GOOGLE_OAUTH_CLIENT_ID')
+  };
+}
+
+export function getGoogleOAuthProjectLabel(): string {
+  return getFirebaseClientConfigFromEnv().projectId || 'configured Google Cloud OAuth project';
+}
 
 export class GmailAuthExpiredError extends Error {
   constructor(message = 'Google Gmail session expired. Please sign in with Google again.') {
@@ -41,10 +69,11 @@ export function parseGoogleOAuthError(err: any): ParsedGoogleOAuthError {
     lower.includes('admin_policy_enforced');
 
   if (isAccessDenied) {
+    const projectLabel = getGoogleOAuthProjectLabel();
     return {
       isAccessDenied: true,
       message:
-        'Google OAuth Error 403 (access_denied): OAuth client "gen-lang-client-0720354505" is in Google Testing Mode and only developer-approved test accounts can sign in.',
+        `Google OAuth Error 403 (access_denied): OAuth client in "${projectLabel}" is in Google Testing Mode and only developer-approved test accounts can sign in.`,
       guidance:
         'Fix options: (1) Open Google Cloud Console -> Google Auth Platform -> Audience -> Test Users and add saidineshreddyp255@gmail.com (or publish the app), (2) sign in with a registered Test User account, or (3) configure server RESEND_API_KEY / GMAIL_REFRESH_TOKEN so backend delivery works without client OAuth.'
     };
@@ -82,8 +111,12 @@ function notifyListeners() {
 function getFirebaseAuthSafe(): Auth | null {
   if (typeof window === 'undefined') return null;
   try {
+    const cfg = getFirebaseClientConfigFromEnv();
+    if (!cfg.apiKey || !cfg.authDomain || !cfg.projectId || !cfg.appId) {
+      return null;
+    }
     if (!firebaseAppInstance) {
-      firebaseAppInstance = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
+      firebaseAppInstance = getApps().length > 0 ? getApps()[0] : initializeApp(cfg);
     }
     if (!firebaseAuthInstance) {
       firebaseAuthInstance = getAuth(firebaseAppInstance);
@@ -147,9 +180,11 @@ export async function googleSignInDirectOAuth(): Promise<{ accessToken: string; 
     throw new Error('Google OAuth is unavailable outside a browser context.');
   }
 
-  const clientId = (firebaseConfig as any).oAuthClientId;
+  const clientId = getFirebaseClientConfigFromEnv().oAuthClientId;
   if (!clientId) {
-    throw new Error('Google OAuth Client ID is missing in applet configuration.');
+    throw new Error(
+      'Google OAuth Client ID is not configured (set VITE_GOOGLE_OAUTH_CLIENT_ID in deployment config, or configure server-side RESEND_API_KEY + verified EMAIL_FROM).'
+    );
   }
 
   const g = (window as any).google;

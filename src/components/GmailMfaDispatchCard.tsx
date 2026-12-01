@@ -12,6 +12,7 @@ import {
   ADMIN_DESIGNATED_EMAIL,
   getGmailAccessToken,
   getGmailConnectedAccount,
+  getGoogleOAuthProjectLabel,
   googleSignInDirectOAuth,
   googleSignInForGmail,
   gmailSignOut,
@@ -205,7 +206,7 @@ export const GmailMfaDispatchCard: React.FC<GmailMfaDispatchCardProps> = ({
                 <strong>Google Testing Mode 403 Fix:</strong> Add{' '}
                 <code className="font-mono font-semibold">{ADMIN_DESIGNATED_EMAIL}</code> under{' '}
                 <strong>Google Cloud Console → Google Auth Platform → Audience → Test Users</strong> for project{' '}
-                <code className="font-mono">gen-lang-client-0720354505</code>, OR configure backend{' '}
+                <code className="font-mono">{getGoogleOAuthProjectLabel()}</code>, OR configure backend{' '}
                 <code className="font-mono">RESEND_API_KEY</code> / <code className="font-mono">GMAIL_REFRESH_TOKEN</code>.
               </div>
             </div>

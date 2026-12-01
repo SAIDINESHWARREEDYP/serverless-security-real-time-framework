@@ -20,13 +20,17 @@
     "test:governance": "tsx test/email-mfa-governance.test.ts",
     "test:admin-layer": "tsx test/admin-security-layer.test.ts",
     "test:hardening-v2": "tsx test/security-hardening-v2.test.ts",
-    "test": "tsx test/auth-security.test.ts && tsx test/rbac-security.test.ts && tsx test/verification-pipeline.test.ts && tsx test/security-hardening.test.ts && tsx test/identity-credentials-workflow.test.ts && tsx test/migration-and-hardening.test.ts && tsx test/recovery-realtime-ui.test.ts && tsx test/final-verification-audit.test.ts && tsx test/ai-and-daily-telemetry.test.ts && tsx test/gmail-mfa-delivery.test.ts && tsx test/email-mfa-governance.test.ts && tsx test/admin-security-layer.test.ts && tsx test/security-hardening-v2.test.ts"
+    "test:secrets": "tsx test/secret-scanning-and-bundle.test.ts",
+    "test:gmail-oauth": "tsx test/gmail-server-oauth-and-ui.test.ts",
+    "test": "tsx test/auth-security.test.ts && tsx test/rbac-security.test.ts && tsx test/verification-pipeline.test.ts && tsx test/security-hardening.test.ts && tsx test/identity-credentials-workflow.test.ts && tsx test/migration-and-hardening.test.ts && tsx test/recovery-realtime-ui.test.ts && tsx test/final-verification-audit.test.ts && tsx test/ai-and-daily-telemetry.test.ts && tsx test/gmail-mfa-delivery.test.ts && tsx test/email-mfa-governance.test.ts && tsx test/admin-security-layer.test.ts && tsx test/security-hardening-v2.test.ts && tsx test/secret-scanning-and-bundle.test.ts && tsx test/gmail-server-oauth-and-ui.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
     "@tailwindcss/vite": "^4.1.14",
+    "@types/d3": "^7.4.3",
     "@types/qrcode": "^1.5.6",
     "@vitejs/plugin-react": "^5.0.4",
+    "d3": "^7.9.2",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "firebase": "^13.4.0",

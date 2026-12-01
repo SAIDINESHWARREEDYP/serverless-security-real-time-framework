@@ -41,7 +41,10 @@ import {
   Mail,
   Send,
   Check,
-  X
+  X,
+  Copy,
+  Link2,
+  Unlink
 } from 'lucide-react';
 import { User, SecurityAuditLog, FunctionRule, SecurityPolicyConfig, AuthSession, UserApprovalStatus } from '../types.ts';
 import { generateSecurityReportData, formatSecurityReportCSV, downloadFile } from '../utils/securityReport.ts';
@@ -49,6 +52,7 @@ import { UserDatabaseModal } from './UserDatabaseModal.tsx';
 import { GmailMfaDispatchCard } from './GmailMfaDispatchCard.tsx';
 import { AdminSecurityLayerPanel } from './AdminSecurityLayerPanel.tsx';
 import { getGmailAccessToken } from '../utils/gmailMfaDelivery.ts';
+import { parseApiJsonSafe } from '../utils/safeApiJson.ts';
 import { useTheme } from '../context/ThemeContext.tsx';
 
 interface AdminCommandCenterProps {
@@ -118,6 +122,9 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
   // Email Authentication Governance & Approval State
   const [adminEmailConfig, setAdminEmailConfig] = useState<any>(null);
   const [emailProviderStatus, setEmailProviderStatus] = useState<any>(null);
+  const [gmailSenderStatus, setGmailSenderStatus] = useState<any>(null);
+  const [pendingOAuthUrl, setPendingOAuthUrl] = useState<string | null>(null);
+  const [copiedRedirectUri, setCopiedRedirectUri] = useState<string | null>(null);
   const [adminEmailInput, setAdminEmailInput] = useState('');
   const [adminStepUpPassword, setAdminStepUpPassword] = useState('');
   const [emailRequests, setEmailRequests] = useState<any[]>([]);
@@ -132,25 +139,36 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
     setEmailGovLoading(true);
     try {
       const headers = getAuthRequestHeaders({ Authorization: `Bearer ${currentSession.token}` });
-      const [cfgRes, reqRes, logRes] = await Promise.all([
+      const [cfgRes, gmailRes, reqRes, logRes] = await Promise.all([
         fetch('/api/system/email-config/admin', { headers }),
+        fetch('/api/system/email-config/gmail/status', { headers }),
         fetch(`/api/system/email-requests?status=${emailReqFilter}`, { headers }),
         fetch('/api/system/email-delivery-logs?limit=20', { headers })
       ]);
-      if (cfgRes.ok) {
-        const d = await cfgRes.json();
-        if (d.success) {
-          setAdminEmailConfig(d.config);
-          setEmailProviderStatus(d.providerStatus);
+      const [cfgParsed, gmailParsed, reqParsed, logParsed] = await Promise.all([
+        parseApiJsonSafe(cfgRes),
+        parseApiJsonSafe(gmailRes),
+        parseApiJsonSafe(reqRes),
+        parseApiJsonSafe(logRes)
+      ]);
+      if (cfgParsed.ok && cfgParsed.data?.success) {
+        setAdminEmailConfig(cfgParsed.data.config);
+        setEmailProviderStatus(cfgParsed.data.providerStatus);
+      }
+      if (gmailParsed.ok && gmailParsed.data?.success) {
+        setGmailSenderStatus(gmailParsed.data.gmailSender);
+        if (gmailParsed.data.providerStatus) {
+          setEmailProviderStatus(gmailParsed.data.providerStatus);
+        }
+        if (gmailParsed.data.gmailSender?.connected) {
+          setPendingOAuthUrl(null);
         }
       }
-      if (reqRes.ok) {
-        const d = await reqRes.json();
-        if (d.success && Array.isArray(d.requests)) setEmailRequests(d.requests);
+      if (reqParsed.ok && reqParsed.data?.success && Array.isArray(reqParsed.data.requests)) {
+        setEmailRequests(reqParsed.data.requests);
       }
-      if (logRes.ok) {
-        const d = await logRes.json();
-        if (d.success && Array.isArray(d.records)) setEmailDeliveryLogs(d.records);
+      if (logParsed.ok && logParsed.data?.success && Array.isArray(logParsed.data.records)) {
+        setEmailDeliveryLogs(logParsed.data.records);
       }
     } catch {
       // ignore transient error
@@ -176,6 +194,135 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
     return () => window.removeEventListener('secops-realtime-update', handler);
   }, [loadEmailGovernance, onRefreshData]);
 
+  React.useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin && event.origin !== window.location.origin) return;
+      const payload = event.data;
+      if (!payload || payload.type !== 'GMAIL_OAUTH_RESULT') return;
+      setPendingOAuthUrl(null);
+      if (payload.success) {
+        setEmailGovNotice({
+          type: 'success',
+          text: payload.message || `Connected server-side Gmail OAuth sender (${payload.senderEmail || 'saidineshreddyp255@gmail.com'}).`
+        });
+        onAddTerminalLog('success', `[GMAIL OAUTH] Connected server-side Gmail sender (${payload.senderEmail || 'saidineshreddyp255@gmail.com'}).`);
+      } else {
+        setEmailGovNotice({
+          type: 'error',
+          text: payload.message || `Gmail OAuth consent failed (${payload.errorCode || 'OAUTH_ERROR'}).`
+        });
+        onAddTerminalLog('alert', `[GMAIL OAUTH FAILED] ${payload.message || payload.errorCode || 'OAuth rejected'}`);
+      }
+      loadEmailGovernance();
+      onRefreshData();
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [loadEmailGovernance, onRefreshData, onAddTerminalLog]);
+
+  const handleConnectServerGmailOAuth = async () => {
+    if (!currentSession?.token) return;
+    setEmailGovBusy('gmail-connect');
+    setEmailGovNotice(null);
+    try {
+      const res = await fetch('/api/system/email-config/gmail/connect', {
+        method: 'POST',
+        headers: getAuthRequestHeaders({
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${currentSession.token}`
+        }),
+        body: JSON.stringify({})
+      });
+      const parsed = await parseApiJsonSafe(res);
+      if (!parsed.ok || !parsed.data?.success || !parsed.data?.authorizationUrl) {
+        setEmailGovNotice({
+          type: 'error',
+          text: parsed.data?.error || parsed.error || 'Could not initialize server-side Gmail OAuth consent flow.'
+        });
+        if (parsed.data?.gmailSender) {
+          setGmailSenderStatus(parsed.data.gmailSender);
+        }
+        return;
+      }
+
+      const authUrl = String(parsed.data.authorizationUrl);
+      setPendingOAuthUrl(authUrl);
+      if (parsed.data.gmailSender) {
+        setGmailSenderStatus(parsed.data.gmailSender);
+      }
+
+      // Open Google OAuth consent in a new tab with opener preserved (avoids window.open)
+      if (typeof document !== 'undefined') {
+        const anchor = document.createElement('a');
+        anchor.href = authUrl;
+        anchor.target = '_blank';
+        anchor.rel = 'opener';
+        anchor.style.display = 'none';
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+      }
+
+      setEmailGovNotice({
+        type: 'success',
+        text: 'OAuth connection pending — complete Google consent for saidineshreddyp255@gmail.com in the opened tab (or click Open Google Consent Tab below).'
+      });
+      onAddTerminalLog('info', '[GMAIL OAUTH] Server-side OAuth authorization initiated (state TTL: 10m).');
+    } catch (err: any) {
+      setEmailGovNotice({ type: 'error', text: err?.message || 'Failed initiating Gmail OAuth connect.' });
+    } finally {
+      setEmailGovBusy(null);
+    }
+  };
+
+  const handleDisconnectServerGmailOAuth = async () => {
+    if (!currentSession?.token) return;
+    setEmailGovBusy('gmail-disconnect');
+    setEmailGovNotice(null);
+    try {
+      const res = await fetch('/api/system/email-config/gmail/disconnect', {
+        method: 'POST',
+        headers: getAuthRequestHeaders({
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${currentSession.token}`
+        }),
+        body: JSON.stringify({})
+      });
+      const parsed = await parseApiJsonSafe(res);
+      if (parsed.ok && parsed.data?.success) {
+        setPendingOAuthUrl(null);
+        setGmailSenderStatus(parsed.data.gmailSender || null);
+        if (parsed.data.providerStatus) setEmailProviderStatus(parsed.data.providerStatus);
+        setEmailGovNotice({
+          type: 'success',
+          text: 'Server-side Gmail OAuth sender disconnected and encrypted tokens wiped.'
+        });
+        onAddTerminalLog('alert', '[GMAIL OAUTH] Server-side Gmail OAuth sender disconnected.');
+        await loadEmailGovernance();
+        await onRefreshData();
+      } else {
+        setEmailGovNotice({ type: 'error', text: parsed.data?.error || parsed.error || 'Failed disconnecting Gmail OAuth sender.' });
+      }
+    } catch (err: any) {
+      setEmailGovNotice({ type: 'error', text: err?.message || 'Network fault disconnecting Gmail OAuth.' });
+    } finally {
+      setEmailGovBusy(null);
+    }
+  };
+
+  const handleCopyRedirectUri = async (uri: string) => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(uri);
+        setCopiedRedirectUri(uri);
+        setTimeout(() => setCopiedRedirectUri(null), 1800);
+      }
+    } catch {
+      // ignore clipboard restrictions
+    }
+  };
+
   const handleDirectActivateAdminEmail = async () => {
     if (!currentSession?.token) return;
     setEmailGovBusy('admin-direct');
@@ -197,8 +344,9 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
           ...(adminStepUpPassword ? { currentPassword: adminStepUpPassword } : {})
         })
       });
-      const d = await res.json();
-      if (res.ok && d.success) {
+      const parsed = await parseApiJsonSafe(res);
+      const d = parsed.data;
+      if (parsed.ok && d?.success) {
         setAdminEmailInput('');
         setAdminStepUpPassword('');
         setEmailGovNotice({
@@ -217,7 +365,8 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
         setEmailGovNotice({
           type: 'error',
           text:
-            d.error ||
+            d?.error ||
+            parsed.error ||
             'Step-up verification or email dispatch failed. Provide your current Admin password (or hold a <5m Admin DO session) and ensure email delivery is configured.'
         });
       }
@@ -241,8 +390,9 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
         }),
         body: JSON.stringify({ durationDays: 21 })
       });
-      const d = await res.json();
-      if (res.ok && d.success) {
+      const parsed = await parseApiJsonSafe(res);
+      const d = parsed.data;
+      if (parsed.ok && d?.success) {
         setEmailGovNotice({
           type: 'success',
           text: d.message || `Renewed 21-day UTC personal email MFA permission for [${username}].`
@@ -251,7 +401,7 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
         await loadEmailGovernance();
         await onRefreshData();
       } else {
-        setEmailGovNotice({ type: 'error', text: d.error || `Failed to renew email permission for [${username}].` });
+        setEmailGovNotice({ type: 'error', text: d?.error || parsed.error || `Failed to renew email permission for [${username}].` });
       }
     } catch (err: any) {
       setEmailGovNotice({ type: 'error', text: err?.message || 'Network exception.' });
@@ -278,18 +428,19 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
         headers: getAuthRequestHeaders(headers),
         body: JSON.stringify(targetEmail ? { email: targetEmail } : {})
       });
-      const d = await res.json();
-      if (res.ok && d.success) {
+      const parsed = await parseApiJsonSafe(res);
+      const d = parsed.data;
+      if (parsed.ok && d?.success) {
         setAdminEmailInput('');
         setEmailGovNotice({
           type: d.verificationEmailSent ? 'success' : 'error',
           text: d.verificationEmailSent
             ? `Ownership verification link dispatched to ${d.config?.configuredEmail}. Click the link in Gmail to activate Administrator Email MFA (Ref: ${d.providerMessageId || 'sent'}).`
-            : `Admin email configured (${d.config?.configuredEmail}), but verification email dispatch failed: ${d.deliveryError || 'Configure server email provider or connect Gmail OAuth bridge below.'}`
+            : `Admin email configured (${d.config?.configuredEmail}), but verification email dispatch failed: ${d.deliveryError || 'Configure server email provider or connect Gmail OAuth below.'}`
         });
         await loadEmailGovernance();
       } else {
-        setEmailGovNotice({ type: 'error', text: d.error || 'Failed to update administrator email settings.' });
+        setEmailGovNotice({ type: 'error', text: d?.error || parsed.error || 'Failed to update administrator email settings.' });
       }
     } catch (err: any) {
       setEmailGovNotice({ type: 'error', text: err?.message || 'Network exception.' });
@@ -311,8 +462,9 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
         }),
         body: action === 'reject' ? JSON.stringify({ reason: 'Rejected by SecOps Administrator' }) : JSON.stringify({})
       });
-      const d = await res.json();
-      if (res.ok && d.success) {
+      const parsed = await parseApiJsonSafe(res);
+      const d = parsed.data;
+      if (parsed.ok && d?.success) {
         setEmailGovNotice({
           type: 'success',
           text: d.message || `Email request ${action}d successfully.`
@@ -320,7 +472,7 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
         await loadEmailGovernance();
         await onRefreshData();
       } else {
-        setEmailGovNotice({ type: 'error', text: d.error || `Failed to ${action} email request.` });
+        setEmailGovNotice({ type: 'error', text: d?.error || parsed.error || `Failed to ${action} email request.` });
       }
     } catch (err: any) {
       setEmailGovNotice({ type: 'error', text: err?.message || 'Network exception.' });
@@ -1970,11 +2122,203 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
             </button>
           </div>
 
-          {!emailProviderStatus?.configured && (
+          {/* Server-Side Free Google Gmail API OAuth Sender Panel */}
+          <div
+            data-testid="server-gmail-oauth-panel"
+            className={`mt-3 p-3.5 rounded-xl border space-y-3 ${
+              isLight ? 'bg-white border-slate-200' : 'bg-slate-950/75 border-slate-800'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={`text-xs font-bold ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                    Google Gmail API Server Sender (Free Server-Side OAuth)
+                  </span>
+                  <span
+                    data-testid="gmail-oauth-state-badge"
+                    className={`px-2 py-0.5 rounded border text-[10px] font-mono font-bold uppercase ${
+                      gmailSenderStatus?.connectionState === 'CONNECTED'
+                        ? isLight
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                          : 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300'
+                        : gmailSenderStatus?.connectionState === 'OAUTH_PENDING' || pendingOAuthUrl
+                        ? isLight
+                          ? 'bg-blue-50 border-blue-200 text-blue-700'
+                          : 'bg-blue-950/50 border-blue-500/40 text-blue-300'
+                        : gmailSenderStatus?.connectionState === 'TOKEN_EXPIRED' ||
+                          gmailSenderStatus?.connectionState === 'ACCESS_REVOKED' ||
+                          gmailSenderStatus?.connectionState === 'FAILED'
+                        ? isLight
+                          ? 'bg-rose-50 border-rose-200 text-rose-700'
+                          : 'bg-rose-950/50 border-rose-500/40 text-rose-300'
+                        : isLight
+                        ? 'bg-amber-50 border-amber-200 text-amber-800'
+                        : 'bg-amber-950/50 border-amber-500/40 text-amber-300'
+                    }`}
+                  >
+                    {pendingOAuthUrl && !gmailSenderStatus?.connected
+                      ? 'OAuth connection pending'
+                      : gmailSenderStatus?.connectionLabel || 'Not configured'}
+                  </span>
+                  {gmailSenderStatus?.lastDeliveryState &&
+                    ['SENDING', 'PROVIDER_ACCEPTED', 'DELIVERY_CONFIRMED', 'FAILED'].includes(
+                      gmailSenderStatus.lastDeliveryState
+                    ) && (
+                      <span
+                        data-testid="gmail-last-delivery-badge"
+                        className={`px-2 py-0.5 rounded border text-[10px] font-mono font-semibold ${
+                          gmailSenderStatus.lastDeliveryState === 'FAILED'
+                            ? isLight
+                              ? 'bg-rose-50 border-rose-200 text-rose-700'
+                              : 'bg-rose-950/50 border-rose-500/40 text-rose-300'
+                            : isLight
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                            : 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300'
+                        }`}
+                      >
+                        Last Send: {gmailSenderStatus.lastDeliveryLabel}
+                      </span>
+                    )}
+                </div>
+                <p className={`text-[11px] mt-1 ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
+                  Cloud Project: <strong className="font-mono">Serverless Security Verification</strong> · Sender:{' '}
+                  <strong className="font-mono">{gmailSenderStatus?.connectedEmail || 'saidineshreddyp255@gmail.com'}</strong>{' '}
+                  · Scope: <code className="font-mono">https://www.googleapis.com/auth/gmail.send</code>
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="btn-connect-server-gmail-oauth"
+                  disabled={emailGovBusy === 'gmail-connect'}
+                  onClick={handleConnectServerGmailOAuth}
+                  className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  <span>
+                    {emailGovBusy === 'gmail-connect'
+                      ? 'Initializing OAuth...'
+                      : gmailSenderStatus?.connected
+                      ? 'Reconnect Gmail Sender'
+                      : 'Connect Gmail Sender (saidineshreddyp255@gmail.com)'}
+                  </span>
+                </button>
+
+                {pendingOAuthUrl && (
+                  <a
+                    href={pendingOAuthUrl}
+                    target="_blank"
+                    rel="opener noreferrer"
+                    data-testid="link-open-gmail-consent-tab"
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1.5"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open Google Consent Tab</span>
+                  </a>
+                )}
+
+                {gmailSenderStatus?.connected && (
+                  <button
+                    type="button"
+                    data-testid="btn-disconnect-server-gmail-oauth"
+                    disabled={emailGovBusy === 'gmail-disconnect'}
+                    onClick={handleDisconnectServerGmailOAuth}
+                    className={`px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50 cursor-pointer ${
+                      isLight
+                        ? 'bg-rose-50 hover:bg-rose-100 border-rose-200 text-rose-700'
+                        : 'bg-rose-950/40 hover:bg-rose-900/60 border-rose-500/40 text-rose-300'
+                    }`}
+                  >
+                    <Unlink className="w-3.5 h-3.5" />
+                    <span>{emailGovBusy === 'gmail-disconnect' ? 'Disconnecting...' : 'Disconnect Gmail Sender'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {gmailSenderStatus &&
+              (!gmailSenderStatus.clientConfigured ||
+                !gmailSenderStatus.encryptionKeyConfigured ||
+                !gmailSenderStatus.redirectUriConfigured ||
+                !gmailSenderStatus.emailFromMatchesDesignatedSender ||
+                (Array.isArray(gmailSenderStatus.missingOrInvalidConfig) &&
+                  gmailSenderStatus.missingOrInvalidConfig.length > 0)) && (
+                <div
+                  data-testid="gmail-oauth-config-warning"
+                  className={`p-2.5 rounded-lg border text-[11px] space-y-1 ${
+                    isLight ? 'bg-amber-50 border-amber-200 text-amber-900' : 'bg-amber-950/35 border-amber-500/35 text-amber-200'
+                  }`}
+                >
+                  <div>
+                    Set server environment variables <code className="font-mono">GMAIL_CLIENT_ID</code>,{' '}
+                    <code className="font-mono">GMAIL_CLIENT_SECRET</code>,{' '}
+                    <code className="font-mono">GMAIL_TOKEN_ENCRYPTION_KEY</code> (32 bytes),{' '}
+                    <code className="font-mono">EMAIL_FROM</code>, and{' '}
+                    <code className="font-mono">GOOGLE_OAUTH_REDIRECT_URI</code> before connecting. Tokens are encrypted server-side with AES-256-GCM and never stored in the browser.
+                  </div>
+                  {Array.isArray(gmailSenderStatus.missingOrInvalidConfig) &&
+                    gmailSenderStatus.missingOrInvalidConfig.length > 0 && (
+                      <div className="font-mono text-[10px] opacity-90">
+                        Pending runtime checks: {gmailSenderStatus.missingOrInvalidConfig.join(' · ')}
+                      </div>
+                    )}
+                </div>
+              )}
+
+            {gmailSenderStatus?.lastError && (
+              <div
+                className={`p-2 rounded-lg border text-[11px] font-mono ${
+                  isLight ? 'bg-rose-50 border-rose-200 text-rose-800' : 'bg-rose-950/40 border-rose-500/35 text-rose-300'
+                }`}
+              >
+                Last OAuth/Send Notice ({gmailSenderStatus.lastErrorCode || 'ERR'}): {gmailSenderStatus.lastError}
+              </div>
+            )}
+
+            <div
+              className={`p-2.5 rounded-lg border space-y-1.5 text-[11px] ${
+                isLight ? 'bg-slate-50 border-slate-200 text-slate-700' : 'bg-slate-900/70 border-slate-800 text-slate-300'
+              }`}
+            >
+              <div className="font-semibold">
+                Google Cloud Console Authorized Redirect URIs (exact backend callback routes):
+              </div>
+              {[
+                ...(Array.isArray(gmailSenderStatus?.recommendedRedirectUris)
+                  ? gmailSenderStatus.recommendedRedirectUris
+                  : [
+                      'https://ais-dev-2gbvx5rv6rvvsia4jitmad-712384669760.asia-east1.run.app/api/oauth/gmail/callback',
+                      'https://ais-pre-2gbvx5rv6rvvsia4jitmad-712384669760.asia-east1.run.app/api/oauth/gmail/callback'
+                    ]),
+                ...(gmailSenderStatus?.callbackUrl &&
+                !(gmailSenderStatus?.recommendedRedirectUris || []).includes(gmailSenderStatus.callbackUrl)
+                  ? [gmailSenderStatus.callbackUrl]
+                  : [])
+              ].map((uri: string) => (
+                <div key={uri} className="flex items-center justify-between gap-2 font-mono text-[10px]">
+                  <span className="truncate">{uri}</span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyRedirectUri(uri)}
+                    className={`px-2 py-0.5 rounded border shrink-0 flex items-center gap-1 cursor-pointer ${
+                      isLight ? 'bg-white border-slate-300 text-slate-700' : 'bg-slate-950 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    {copiedRedirectUri === uri ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                    <span>{copiedRedirectUri === uri ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {!emailProviderStatus?.configured && !gmailSenderStatus?.clientConfigured && (
             <GmailMfaDispatchCard
               compact
               onAddTerminalLog={onAddTerminalLog}
-              subtitle="Server email provider secrets (RESEND_API_KEY / GMAIL_REFRESH_TOKEN) are not set. Connect an approved Google Test User here to send Admin/User verification emails cleanly."
+              subtitle="Server email provider secrets (RESEND_API_KEY / GMAIL_CLIENT_ID) are not set. Connect an approved Google Test User here to send Admin/User verification emails cleanly."
             />
           )}
         </div>

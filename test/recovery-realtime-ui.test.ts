@@ -1272,7 +1272,170 @@ async function runTests() {
       hookRoot.unmount();
     });
     doc.body.removeChild(hookContainer);
-    console.log('✔ PASS 5: Live Express SSE stream reconnect & useRealtimeMonitor fallback/backoff recovery verified');
+
+    // 5C: Section F SSE Edge Reliability (burst onerror, Retry Now, offline/online, deadline-based visibility sync, unmount safety)
+    createdEventSources.length = 0;
+    const edgeContainer = doc.createElement('div');
+    doc.body.appendChild(edgeContainer);
+    let edgeState: any = null;
+    let edgeRenderCount = 0;
+
+    const EdgeHookProbe = () => {
+      edgeRenderCount += 1;
+      const state = useRealtimeMonitor({
+        pollingIntervalMs: 10000,
+        initialReconnectDelayMs: 6000,
+        jitterRatio: 0
+      });
+      edgeState = state;
+      return React.createElement(
+        'span',
+        null,
+        `${state.connectionStatus}:${state.uiConnectionStatus}:${state.reconnectionIn ?? 'none'}`
+      );
+    };
+
+    const edgeRoot = createRoot(edgeContainer as any);
+    await React.act(async () => {
+      edgeRoot.render(React.createElement(EdgeHookProbe));
+    });
+    await React.act(async () => {
+      createdEventSources[0].onopen?.();
+    });
+    assert.strictEqual(edgeState.connectionStatus, 'LIVE_STREAMING');
+    assert.strictEqual(edgeState.uiConnectionStatus, 'connected');
+    assert.strictEqual(edgeState.reconnectionIn, null);
+
+    // Repeated onerror burst must coalesce to a single backoff timer and reconnectAttempts = 1
+    await React.act(async () => {
+      createdEventSources[0].onerror?.(new Error('drop1'));
+      createdEventSources[0].onerror?.(new Error('drop2'));
+    });
+    assert.strictEqual(edgeState.connectionStatus, 'POLLING_FALLBACK');
+    assert.strictEqual(edgeState.uiConnectionStatus, 'syncing');
+    assert.strictEqual(edgeState.reconnectAttempts, 1);
+    assert.strictEqual(edgeState.reconnectionIn, 6);
+    assert.ok(typeof edgeState.retryDeadlineAt === 'number' && edgeState.retryDeadlineAt > Date.now());
+    assert.strictEqual(createdEventSources.length, 1);
+
+    // Manual Retry Now cancels active 6s backoff immediately
+    await React.act(async () => {
+      edgeState.reconnectNow();
+    });
+    assert.strictEqual(createdEventSources.length, 2, 'Manual Retry Now must immediately open new EventSource');
+    assert.strictEqual(edgeState.reconnectionIn, null);
+    assert.strictEqual(edgeState.reconnectAttempts, 0);
+    await React.act(async () => {
+      createdEventSources[1].onopen?.();
+    });
+    assert.strictEqual(edgeState.connectionStatus, 'LIVE_STREAMING');
+
+    // Browser offline -> online transition (attach real listener map on globalThis window shim)
+    const origWinAdd = (globalThis as any).addEventListener;
+    const origWinRemove = (globalThis as any).removeEventListener;
+    const origWinDispatch = (globalThis as any).dispatchEvent;
+    const winListeners = new Map<string, Set<Function>>();
+    (globalThis as any).addEventListener = (type: string, fn: Function) => {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type)!.add(fn);
+    };
+    (globalThis as any).removeEventListener = (type: string, fn: Function) => {
+      winListeners.get(type)?.delete(fn);
+    };
+    (globalThis as any).dispatchEvent = (ev: any) => {
+      for (const fn of winListeners.get(ev?.type) || []) {
+        fn(ev);
+      }
+      return true;
+    };
+
+    try {
+      // Re-mount EdgeHookProbe under active window event listener map so offline/online listeners register
+      await React.act(async () => {
+        edgeRoot.render(React.createElement(EdgeHookProbe));
+      });
+      await React.act(async () => {
+        edgeRoot.unmount();
+      });
+      const edgeRoot2 = createRoot(edgeContainer as any);
+      createdEventSources.length = 0;
+      await React.act(async () => {
+        edgeRoot2.render(React.createElement(EdgeHookProbe));
+      });
+      await React.act(async () => {
+        createdEventSources[0].onopen?.();
+      });
+
+      await React.act(async () => {
+        (globalThis as any).dispatchEvent({ type: 'offline' });
+      });
+      assert.strictEqual(edgeState.isOnline, false);
+      assert.strictEqual(edgeState.connectionStatus, 'POLLING_FALLBACK');
+      assert.strictEqual(createdEventSources[0].closed, true);
+      assert.strictEqual(edgeState.reconnectionIn, null);
+
+      await React.act(async () => {
+        (globalThis as any).dispatchEvent({ type: 'online' });
+      });
+      assert.strictEqual(edgeState.isOnline, true);
+      assert.strictEqual(createdEventSources.length, 2, 'Coming back online must trigger immediate reconnect');
+      await React.act(async () => {
+        createdEventSources[1].onopen?.();
+      });
+      assert.strictEqual(edgeState.connectionStatus, 'LIVE_STREAMING');
+
+      // Deadline-derived countdown + tab foreground recovery when throttled past deadline
+      const realDateNow = Date.now;
+      let fakeNow = realDateNow();
+      Date.now = () => fakeNow;
+      try {
+        await React.act(async () => {
+          createdEventSources[1].onerror?.(new Error('drop-before-sleep'));
+        });
+        assert.strictEqual(edgeState.reconnectionIn, 6);
+
+        // Simulate browser sleep 3.5s (without relying on accumulated ticks) -> visibilitychange updates from deadline
+        fakeNow += 3500;
+        Object.defineProperty(doc, 'visibilityState', { configurable: true, get: () => 'visible' });
+        await React.act(async () => {
+          doc.dispatchEvent(new (globalThis as any).Event('visibilitychange'));
+        });
+        assert.strictEqual(edgeState.reconnectionIn, 3, 'Countdown must reflect remaining deadline (2.5s -> 3s)');
+
+        // Simulate sleep past full deadline -> foreground visibilitychange triggers immediate reconnect
+        fakeNow += 3000;
+        await React.act(async () => {
+          doc.dispatchEvent(new (globalThis as any).Event('visibilitychange'));
+        });
+        assert.strictEqual(createdEventSources.length, 3, 'Expired deadline on foreground return must reconnect immediately');
+      } finally {
+        Date.now = realDateNow;
+      }
+
+      // Component unmount during active backoff -> zero post-unmount state updates or leaked timers
+      await React.act(async () => {
+        createdEventSources[2].onerror?.(new Error('drop-before-unmount'));
+      });
+      assert.strictEqual(edgeState.reconnectAttempts, 2);
+      assert.strictEqual(edgeState.reconnectionIn, 12);
+      const rendersAtUnmount = edgeRenderCount;
+      const sourcesAtUnmount = createdEventSources.length;
+      await React.act(async () => {
+        edgeRoot2.unmount();
+      });
+      await React.act(async () => {
+        await new Promise((r) => setTimeout(r, 350));
+      });
+      assert.strictEqual(edgeRenderCount, rendersAtUnmount, 'Unmounted hook must trigger zero post-unmount state updates');
+      assert.strictEqual(createdEventSources.length, sourcesAtUnmount, 'Unmounted hook must not spawn new EventSources');
+    } finally {
+      (globalThis as any).addEventListener = origWinAdd;
+      (globalThis as any).removeEventListener = origWinRemove;
+      (globalThis as any).dispatchEvent = origWinDispatch;
+    }
+    doc.body.removeChild(edgeContainer);
+
+    console.log('✔ PASS 5: Live Express SSE stream reconnect & useRealtimeMonitor fallback/backoff/edge lifecycle verified');
 
     // =========================================================================
     // TEST 6: ThreatHeatmap Intensity Coordinate Mapping, React 19 UI & SHA-256 Chain Check

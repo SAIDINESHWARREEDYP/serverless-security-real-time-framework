@@ -106,6 +106,13 @@ app.use('/api', apiBurstRateLimitMiddleware);
 
 // Mount Master API Routing (/api and /api/v1)
 app.use('/api', rootRouter);
+app.use('/api', (req, res) => {
+  return res.status(404).json({
+    success: false,
+    errorCode: 'API_ROUTE_NOT_FOUND',
+    error: `API endpoint not found: ${req.method} ${req.originalUrl}`
+  });
+});
 
 // Centralized Fail-Closed Error Handling Middleware
 app.use(errorHandlerMiddleware);

@@ -1047,6 +1047,7 @@ export default function App() {
           usersCount={users.length}
           blockedCount={blockedCount}
           connectionStatus={connectionStatus}
+          realtimeTelemetry={realtime}
           onLogout={handleLogout}
           onOpenSecurityReport={() => setIsSecurityReportOpen(true)}
           pendingApprovalCount={pendingApprovalCount}

@@ -42,7 +42,9 @@ export const ADMIN_ISOLATED_TABLES: ReadonlySet<string> = new Set([
   'admin_trusted_devices',
   'break_glass_requests',
   'admin_security_audit',
-  'honeypot_events'
+  'honeypot_events',
+  'gmail_oauth_states',
+  'gmail_sender_credentials'
 ]);
 
 export const PublicApplicationWorker = {

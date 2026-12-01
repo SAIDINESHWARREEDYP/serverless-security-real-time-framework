@@ -11,9 +11,10 @@ import {
   Clock,
   Menu
 } from 'lucide-react';
-import { AuthSession } from '../types.ts';
+import { AuthSession, RealtimeTelemetrySnapshot } from '../types.ts';
 import { useTheme } from '../context/ThemeContext.tsx';
 import { getSectionMetaForTab } from '../utils/sectionThemes.ts';
+import { formatReconnectCountdownLabel } from '../hooks/useRealtimeMonitor.ts';
 import { ThemeToggle } from './ThemeToggle.tsx';
 
 export type FeatureTabId =
@@ -48,6 +49,7 @@ interface HeaderProps {
   usersCount?: number;
   blockedCount?: number;
   connectionStatus?: 'connected' | 'syncing' | 'reconnecting';
+  realtimeTelemetry?: RealtimeTelemetrySnapshot;
   onLogout?: () => void;
   onOpenSecurityReport?: () => void;
   pendingApprovalCount?: number;
@@ -73,6 +75,7 @@ export const Header: React.FC<HeaderProps> = ({
   usersCount = 0,
   blockedCount = 0,
   connectionStatus = 'connected',
+  realtimeTelemetry,
   onLogout,
   onOpenSecurityReport,
   pendingApprovalCount = 0,
@@ -113,17 +116,62 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
 
         <div className="flex items-center gap-3 flex-wrap tabular-nums">
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5" data-testid="header-realtime-status">
             <span className={`w-2 h-2 rounded-full ${
               connectionStatus === 'connected' ? 'bg-emerald-500' :
               connectionStatus === 'syncing' ? 'bg-blue-500' :
               'bg-amber-500'
             }`}></span>
-            <span className={connectionStatus === 'connected' ? (isLight ? 'text-emerald-700 font-semibold' : 'text-emerald-400 font-semibold') : (isLight ? 'text-slate-600' : 'text-slate-400')}>
-              {connectionStatus === 'connected' ? 'Edge Mesh Active · 1.4ms' :
-               connectionStatus === 'syncing' ? 'Synchronizing Pipeline...' :
-               'Reconnecting Gateway...'}
-            </span>
+            {(() => {
+              const countdownLabel = formatReconnectCountdownLabel(
+                realtimeTelemetry?.reconnectionIn ?? realtimeTelemetry?.nextRetryInSeconds,
+                realtimeTelemetry?.reconnectAttempts
+              );
+              const isOffline = realtimeTelemetry?.isOnline === false;
+              const statusText =
+                connectionStatus === 'connected'
+                  ? 'Edge Mesh Active · 1.4ms'
+                  : isOffline
+                  ? countdownLabel
+                    ? `Offline · ${countdownLabel}`
+                    : 'Offline · Polling Fallback'
+                  : countdownLabel
+                  ? `Poll Fallback · ${countdownLabel}`
+                  : connectionStatus === 'syncing'
+                  ? 'Synchronizing Pipeline...'
+                  : 'Reconnecting Gateway...';
+              return (
+                <>
+                  <span
+                    className={
+                      connectionStatus === 'connected'
+                        ? isLight
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-emerald-400 font-semibold'
+                        : isLight
+                        ? 'text-amber-700 font-medium'
+                        : 'text-amber-300 font-medium'
+                    }
+                  >
+                    {statusText}
+                  </span>
+                  {connectionStatus !== 'connected' && realtimeTelemetry?.reconnectNow && (
+                    <button
+                      type="button"
+                      data-testid="btn-header-reconnect-now"
+                      onClick={realtimeTelemetry.reconnectNow}
+                      className={`ml-1 px-1.5 py-0.5 rounded border text-[10px] font-semibold cursor-pointer transition-colors ${
+                        isLight
+                          ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300'
+                          : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border-amber-500/40'
+                      }`}
+                    >
+                      Retry Now
+                    </button>
+                  )}
+                </>
+              );
+            })()}
           </div>
           <span className={isLight ? 'text-slate-300' : 'text-slate-700'}>|</span>
           <span className={`text-[11px] ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>SLA: 99.99% · NIST SP 800-207</span>

@@ -123,13 +123,14 @@ async function runTests() {
       }
       assert.ok(cleanInspect.indexes.has('idx_mfa_challenges_token'), 'Missing idx_mfa_challenges_token');
       assert.ok(cleanInspect.indexes.has('idx_mfa_challenges_user'), 'Missing idx_mfa_challenges_user');
-      assert.strictEqual(cleanInspect.migrations.length, 9, 'Expected 9 applied migrations in clean DB');
+      assert.strictEqual(cleanInspect.migrations.length, 10, 'Expected 10 applied migrations in clean DB');
       assert.ok(cleanInspect.migrations.includes('0004_mfa_enrollment_status.sql'), 'Expected 0004_mfa_enrollment_status.sql');
       assert.ok(cleanInspect.migrations.includes('0005_individual_email_mfa.sql'), 'Expected 0005_individual_email_mfa.sql');
       assert.ok(cleanInspect.migrations.includes('0006_recovery_codes_ttl.sql'), 'Expected 0006_recovery_codes_ttl.sql');
       assert.ok(cleanInspect.migrations.includes('0007_monthly_email_permission.sql'), 'Expected 0007_monthly_email_permission.sql');
       assert.ok(cleanInspect.migrations.includes('0008_admin_security_layer.sql'), 'Expected 0008_admin_security_layer.sql');
       assert.ok(cleanInspect.migrations.includes('0009_hardening_service_binding_21d_totp.sql'), 'Expected 0009_hardening_service_binding_21d_totp.sql');
+      assert.ok(cleanInspect.migrations.includes('0010_gmail_oauth_sender.sql'), 'Expected 0010_gmail_oauth_sender.sql');
       for (const secTbl of [
         'admin_perimeter_config',
         'admin_do_sessions',
@@ -193,7 +194,7 @@ async function runTests() {
       assert.ok(upgradedInspect.tables.has('admin_do_sessions'), 'Upgraded DB must contain admin_do_sessions');
       assert.ok(upgradedInspect.tables.has('admin_secret_rate_limits'), 'Upgraded DB must contain admin_secret_rate_limits');
       assert.ok(upgradedInspect.indexes.has('idx_mfa_challenges_token'), 'Upgraded DB must contain idx_mfa_challenges_token');
-      assert.strictEqual(upgradedInspect.migrations.length, 9, 'Repeated initialization must keep exactly 9 migration entries');
+      assert.strictEqual(upgradedInspect.migrations.length, 10, 'Repeated initialization must keep exactly 10 migration entries');
       const preservedUser = upgradedInspect.raw.prepare('SELECT password_hash, status, mfa_enrolled FROM users WHERE id = ?').get('usr_legacy_custom') as any;
       assert.strictEqual(preservedUser?.password_hash, 'custom_legacy_hash_keep_me', 'Existing custom user hash must not be overwritten');
       assert.strictEqual(Number(preservedUser?.mfa_enrolled), 0, 'Unverified legacy user must default to mfa_enrolled = 0');

@@ -11,6 +11,7 @@ import {
 import { QRCodeSVG } from 'qrcode.react';
 import { MfaPendingChallenge, AuthSession } from '../types.ts';
 import { getGmailAccessToken } from '../utils/gmailMfaDelivery.ts';
+import { parseApiJsonSafe } from '../utils/safeApiJson.ts';
 import { GmailMfaDispatchCard } from './GmailMfaDispatchCard.tsx';
 import { useTheme } from '../context/ThemeContext.tsx';
 
@@ -131,10 +132,11 @@ export const EmailMfaVerification: React.FC<EmailMfaVerificationProps> = ({
           idempotencyKey
         })
       });
-      const data = await res.json().catch(() => ({}));
+      const parsed = await parseApiJsonSafe(res);
+      const data = parsed.data || {};
 
-      if (!res.ok || !data.success || data.deliveryStatus !== 'SENT') {
-        const providerErrorCode = String(data.providerErrorCode || '');
+      if (!parsed.ok || !data.success || data.deliveryStatus !== 'SENT') {
+        const providerErrorCode = String(data.providerErrorCode || (parsed.isHtmlFallback ? 'API_HTML_FALLBACK' : ''));
         const needsBridge =
           res.status === 503 ||
           res.status === 401 ||
@@ -143,6 +145,8 @@ export const EmailMfaVerification: React.FC<EmailMfaVerificationProps> = ({
           providerErrorCode === 'EMAIL_PROVIDER_UNCONFIGURED' ||
           providerErrorCode === 'NO_EMAIL_PROVIDER' ||
           providerErrorCode === 'GMAIL_AUTH_EXPIRED' ||
+          providerErrorCode === 'GMAIL_TOKEN_EXPIRED' ||
+          providerErrorCode === 'GMAIL_ACCESS_REVOKED' ||
           providerErrorCode === 'GMAIL_OAUTH_EXPIRED_OR_DENIED';
 
         // Allow a fresh retry attempt key on terminal failures
@@ -152,13 +156,13 @@ export const EmailMfaVerification: React.FC<EmailMfaVerificationProps> = ({
           provider: data.provider,
           providerErrorCode,
           maskedEmail: data.maskedEmail || challenge.emailMasked || undefined,
-          error: data.error || 'Email delivery provider failed to dispatch verification code.',
+          error: data.error || parsed.error || 'Email delivery provider failed to dispatch verification code.',
           showOAuthBridge: needsBridge
         });
         if (typeof data.retryAfterSeconds === 'number' && data.retryAfterSeconds > 0) {
           setResendCooldown(data.retryAfterSeconds);
         }
-        onAddTerminalLog?.('alert', `[EMAIL MFA FAILED] ${data.error || 'Provider rejected or unconfigured.'}`);
+        onAddTerminalLog?.('alert', `[EMAIL MFA FAILED] ${data.error || parsed.error || 'Provider rejected or unconfigured.'}`);
         return;
       }
 
@@ -337,16 +341,24 @@ export const EmailMfaVerification: React.FC<EmailMfaVerificationProps> = ({
                   >
                     STATE:{' '}
                     {challengeExpired
-                      ? 'EXPIRED'
+                      ? 'Expired'
                       : emailSendState === 'SENT'
-                      ? 'PROVIDER_ACCEPTED'
+                      ? 'Provider accepted'
                       : emailSendState === 'SENDING'
-                      ? 'SENDING'
+                      ? 'Sending'
                       : emailSendState === 'FAILED'
-                      ? 'DELIVERY_FAILED'
+                      ? 'Failed'
+                      : challenge.providerStatus?.gmailSender?.connectionState === 'OAUTH_PENDING'
+                      ? 'OAuth connection pending'
+                      : challenge.providerStatus?.gmailSender?.connectionState === 'TOKEN_EXPIRED'
+                      ? 'Token expired'
+                      : challenge.providerStatus?.gmailSender?.connectionState === 'ACCESS_REVOKED'
+                      ? 'Access revoked'
                       : !challenge.providerStatus?.configured
-                      ? 'NOT_CONFIGURED'
-                      : 'READY'}
+                      ? 'Not configured'
+                      : challenge.providerStatus?.gmailSender?.connected
+                      ? 'Connected'
+                      : 'Connected'}
                   </span>
                 </div>
               </div>

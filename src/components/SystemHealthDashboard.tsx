@@ -50,7 +50,9 @@ import {
   DailyActivityPoint
 } from '../types.ts';
 import { useTheme } from '../context/ThemeContext.tsx';
+import { formatReconnectCountdownLabel } from '../hooks/useRealtimeMonitor.ts';
 import { ThreatHeatmap } from './ThreatHeatmap.tsx';
+import { UserRiskDistributionD3Chart } from './UserRiskDistributionD3Chart.tsx';
 
 interface SystemHealthDashboardProps {
   users: User[];
@@ -703,16 +705,49 @@ export const SystemHealthDashboard: React.FC<SystemHealthDashboardProps> = ({
                 System Health &amp; Threat Telemetry
               </h2>
               <span className="text-slate-400 text-xs" aria-hidden="true">·</span>
-              <span className={`text-xs font-mono tabular-nums ${
-                realtimeTelemetry?.connectionStatus === 'LIVE_STREAMING'
-                  ? 'text-emerald-600 dark:text-[#00ff87]'
-                  : 'text-amber-500'
-              }`}>
-                {realtimeTelemetry?.connectionStatus === 'LIVE_STREAMING'
-                  ? `SSE Live (${realtimeTelemetry.streamEventsCount} events)`
-                  : realtimeTelemetry?.connectionStatus === 'POLLING_FALLBACK'
-                  ? 'Adaptive Poll Mode'
-                  : 'Recharts + Heatmap Engine'}
+              <span
+                data-testid="system-health-realtime-status"
+                className={`inline-flex items-center gap-2 text-xs font-mono tabular-nums ${
+                  realtimeTelemetry?.connectionStatus === 'LIVE_STREAMING'
+                    ? 'text-emerald-600 dark:text-[#00ff87]'
+                    : 'text-amber-500'
+                }`}
+              >
+                {(() => {
+                  if (realtimeTelemetry?.connectionStatus === 'LIVE_STREAMING') {
+                    return `SSE Live (${realtimeTelemetry.streamEventsCount} events)`;
+                  }
+                  const countdownLabel = formatReconnectCountdownLabel(
+                    realtimeTelemetry?.reconnectionIn ?? realtimeTelemetry?.nextRetryInSeconds,
+                    realtimeTelemetry?.reconnectAttempts
+                  );
+                  if (countdownLabel) {
+                    return realtimeTelemetry?.connectionStatus === 'POLLING_FALLBACK'
+                      ? `Adaptive Poll · ${countdownLabel}`
+                      : countdownLabel;
+                  }
+                  return realtimeTelemetry?.connectionStatus === 'POLLING_FALLBACK'
+                    ? 'Adaptive Poll Mode'
+                    : realtimeTelemetry?.connectionStatus === 'RECONNECTING'
+                    ? 'Reconnecting SSE Stream...'
+                    : 'Recharts + Heatmap Engine';
+                })()}
+                {realtimeTelemetry &&
+                  realtimeTelemetry.connectionStatus !== 'LIVE_STREAMING' &&
+                  realtimeTelemetry.reconnectNow && (
+                    <button
+                      type="button"
+                      data-testid="btn-system-health-reconnect-now"
+                      onClick={realtimeTelemetry.reconnectNow}
+                      className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold cursor-pointer ${
+                        isLight
+                          ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300'
+                          : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border-amber-500/40'
+                      }`}
+                    >
+                      Retry
+                    </button>
+                  )}
               </span>
             </div>
             <p className={`text-xs mt-0.5 ${isLight ? 'text-slate-500' : 'text-[#94a3b8]'}`}>
@@ -1463,6 +1498,15 @@ export const SystemHealthDashboard: React.FC<SystemHealthDashboardProps> = ({
               <span className="text-emerald-500 font-semibold">Evaluated Per Invocation</span>
             </div>
           </div>
+        )}
+
+        {/* D3 ACTIVE USER RISK SCORE DISTRIBUTION HISTOGRAM */}
+        {(activeView === 'both' || activeView === 'risk') && (
+          <UserRiskDistributionD3Chart
+            users={users}
+            logs={logs}
+            maxThreshold={maxThreshold}
+          />
         )}
 
         {/* CHART 3: D1 DATABASE LATENCY & REQUEST-TO-PERSISTENCE TREND */}

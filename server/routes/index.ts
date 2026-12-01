@@ -23,7 +23,18 @@ import { usernameRequestRepository } from '../repositories/username-request.repo
 import { verificationService } from '../services/verification.service.ts';
 import { authService } from '../services/auth.service.ts';
 import { emailAuthService } from '../services/emailAuth.service.ts';
-import { normalizeAndValidateEmail } from '../services/emailDelivery.service.ts';
+import { getLiveEmailProviderStatus, normalizeAndValidateEmail } from '../services/emailDelivery.service.ts';
+import {
+  disconnectGmailSender,
+  getGmailSenderStatus,
+  handleGmailOAuthCallback,
+  startGmailOAuthConnect
+} from '../services/gmailOAuth.service.ts';
+import {
+  renderGmailOAuthPopupHtml,
+  sanitizeTrustedAppOrigin
+} from '../../src/utils/gmailOAuthCrypto.ts';
+import { sanitizeRealtimeEventPayload } from './v1/realtime.routes.ts';
 import { db } from '../db.ts';
 import adminSecurityRouter, {
   expressAuditForwarder,
@@ -43,6 +54,23 @@ import {
   generateRecoveryCodes,
   getTotpRemainingSeconds
 } from '../../src/utils/mfa.ts';
+
+function resolvePublicRequestOrigin(req: Request): string {
+  const xfProto = typeof req.headers['x-forwarded-proto'] === 'string'
+    ? req.headers['x-forwarded-proto'].split(',')[0].trim()
+    : '';
+  const xfHost = typeof req.headers['x-forwarded-host'] === 'string'
+    ? req.headers['x-forwarded-host'].split(',')[0].trim()
+    : '';
+  const host = xfHost || req.get('host') || '';
+  if (host) {
+    const proto = xfProto || req.protocol || 'http';
+    return `${proto}://${host}`.replace(/\/+$/, '');
+  }
+  const originHeader = typeof req.headers['origin'] === 'string' ? req.headers['origin'].trim() : '';
+  if (originHeader) return originHeader.replace(/\/+$/, '');
+  return (process.env.APP_URL || 'http://localhost:3000').replace(/\/+$/, '');
+}
 
 const VALID_ROLES = new Set([
   'Admin',
@@ -180,11 +208,17 @@ rootRouter.get('/realtime/stream', (req, res) => {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-transform',
-    'Connection': 'keep-alive'
+    'Connection': 'keep-alive',
+    'X-Accel-Buffering': 'no'
   });
-  res.write(`data: ${JSON.stringify({ type: 'CONNECTED', serverTime: new Date().toISOString() })}\n\n`);
+  const latestRows = auditRepository.getEvents(1, 0);
+  let seq = Number(latestRows[0]?.id) || 1;
+  res.write(`id: ${seq}\ndata: ${JSON.stringify({ type: 'CONNECTED', serverTime: new Date().toISOString(), latestAuditId: latestRows[0]?.id || 0 })}\n\n`);
   const unsub = auditRepository.subscribe((ev) => {
-    try { res.write(`data: ${JSON.stringify(ev)}\n\n`); } catch { /* ignore */ }
+    try {
+      seq += 1;
+      res.write(`id: ${seq}\ndata: ${JSON.stringify(sanitizeRealtimeEventPayload(ev))}\n\n`);
+    } catch { /* ignore */ }
   });
   req.on('close', unsub);
 });
@@ -831,11 +865,96 @@ rootRouter.get(
   '/system/email-config/admin',
   authenticateMiddleware,
   requireRole('Super Administrator', 'Security Administrator', 'Admin'),
-  async (_req: Request, res: Response) => {
+  async (req: Request, res: Response) => {
     const out = await emailAuthService.getAdminEmailConfigLive();
-    return res.json({ success: true, ...out });
+    const origin = resolvePublicRequestOrigin(req);
+    const providerStatus = await getLiveEmailProviderStatus(origin);
+    return res.json({ success: true, ...out, providerStatus });
   }
 );
+
+rootRouter.get(
+  '/system/email-config/gmail/status',
+  authenticateMiddleware,
+  requireRole('Super Administrator', 'Security Administrator', 'Admin'),
+  async (req: Request, res: Response) => {
+    const origin = resolvePublicRequestOrigin(req);
+    const gmailSender = getGmailSenderStatus(origin);
+    const providerStatus = await getLiveEmailProviderStatus(origin);
+    return res.json({ success: true, gmailSender, providerStatus });
+  }
+);
+
+rootRouter.post(
+  '/system/email-config/gmail/connect',
+  authenticateMiddleware,
+  requireRole('Super Administrator', 'Security Administrator', 'Admin'),
+  (req: Request, res: Response) => {
+    const rawOrigin = resolvePublicRequestOrigin(req);
+    const trustedOrigin =
+      sanitizeTrustedAppOrigin(rawOrigin, [process.env.APP_URL, process.env.ZERO_TRUST_ORIGIN]) ||
+      'http://localhost:3000';
+    const rawOpenerHeader = typeof req.headers['origin'] === 'string' ? req.headers['origin'].trim() : '';
+    const trustedOpenerOrigin =
+      sanitizeTrustedAppOrigin(rawOpenerHeader, [trustedOrigin, process.env.APP_URL, process.env.ZERO_TRUST_ORIGIN]) ||
+      trustedOrigin;
+    const out = startGmailOAuthConnect({
+      adminUser: req.user!,
+      adminSessionId: req.adminSessionId || req.header('X-Admin-Session-ID')?.trim(),
+      appOrigin: trustedOrigin,
+      openerOrigin: trustedOpenerOrigin,
+      ipAddress: req.ip
+    });
+    if (!out.success) {
+      return res.status(out.status).json(out);
+    }
+    return res.json(out);
+  }
+);
+
+rootRouter.post(
+  '/system/email-config/gmail/disconnect',
+  authenticateMiddleware,
+  requireRole('Super Administrator', 'Security Administrator', 'Admin'),
+  async (req: Request, res: Response) => {
+    const out = await disconnectGmailSender({
+      adminUser: req.user!,
+      ipAddress: req.ip
+    });
+    const providerStatus = await getLiveEmailProviderStatus(resolvePublicRequestOrigin(req));
+    return res.status(out.status).json({ ...out, providerStatus });
+  }
+);
+
+rootRouter.get('/oauth/gmail/callback', async (req: Request, res: Response) => {
+  const code = typeof req.query?.code === 'string' ? req.query.code : undefined;
+  const state = typeof req.query?.state === 'string' ? req.query.state : undefined;
+  const error = typeof req.query?.error === 'string' ? req.query.error : undefined;
+  const errorDescription = typeof req.query?.error_description === 'string' ? req.query.error_description : undefined;
+
+  const result = await handleGmailOAuthCallback({
+    code,
+    state,
+    error,
+    errorDescription,
+    ipAddress: req.ip
+  });
+
+  res.status(result.status);
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  return res.send(
+    renderGmailOAuthPopupHtml({
+      success: result.success,
+      connectionState: result.connectionState,
+      senderEmail: result.senderEmail,
+      errorCode: result.errorCode,
+      message: result.message,
+      openerOrigin: result.openerOrigin,
+      allowedOrigins: [process.env.APP_URL, process.env.ZERO_TRUST_ORIGIN, resolvePublicRequestOrigin(req)]
+    })
+  );
+});
 
 rootRouter.post(
   '/system/email-config/admin',
@@ -1007,20 +1126,37 @@ rootRouter.post(
   '/system/email-requests/:id/approve',
   authenticateMiddleware,
   requireRole('Super Administrator', 'Security Administrator', 'Admin'),
-  (req: Request, res: Response) => {
+  async (req: Request, res: Response) => {
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
     const out = emailAuthService.reviewEmailAssociationRequest({
       requestId: req.params.id,
       action: 'APPROVE',
       adminUser: req.user!,
-      reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+      reason,
       ipAddress: req.ip
     });
     if (!out.success) {
       return res.status(out.status || 400).json({ success: false, error: out.error });
     }
+    const transientGmailAccessToken =
+      typeof req.headers['x-gmail-access-token'] === 'string' && req.headers['x-gmail-access-token'].trim().length >= 16
+        ? req.headers['x-gmail-access-token'].trim()
+        : undefined;
+    const notify = await emailAuthService
+      .notifyEmailReviewDecision({
+        request: out.request,
+        action: 'APPROVE',
+        adminUsername: req.user!.username,
+        reason,
+        transientGmailAccessToken
+      })
+      .catch(() => ({ sent: false }));
     return res.json({
       success: true,
       request: out.request,
+      notificationEmailSent: Boolean(notify.sent),
+      notificationProvider: (notify as any).provider,
+      notificationMessageId: (notify as any).providerMessageId,
       message: `Approved authentication email [${out.request?.requested_email}] for [${out.request?.username}].`
     });
   }
@@ -1030,20 +1166,37 @@ rootRouter.post(
   '/system/email-requests/:id/reject',
   authenticateMiddleware,
   requireRole('Super Administrator', 'Security Administrator', 'Admin'),
-  (req: Request, res: Response) => {
+  async (req: Request, res: Response) => {
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
     const out = emailAuthService.reviewEmailAssociationRequest({
       requestId: req.params.id,
       action: 'REJECT',
       adminUser: req.user!,
-      reason: typeof req.body?.reason === 'string' ? req.body.reason : undefined,
+      reason,
       ipAddress: req.ip
     });
     if (!out.success) {
       return res.status(out.status || 400).json({ success: false, error: out.error });
     }
+    const transientGmailAccessToken =
+      typeof req.headers['x-gmail-access-token'] === 'string' && req.headers['x-gmail-access-token'].trim().length >= 16
+        ? req.headers['x-gmail-access-token'].trim()
+        : undefined;
+    const notify = await emailAuthService
+      .notifyEmailReviewDecision({
+        request: out.request,
+        action: 'REJECT',
+        adminUsername: req.user!.username,
+        reason,
+        transientGmailAccessToken
+      })
+      .catch(() => ({ sent: false }));
     return res.json({
       success: true,
       request: out.request,
+      notificationEmailSent: Boolean(notify.sent),
+      notificationProvider: (notify as any).provider,
+      notificationMessageId: (notify as any).providerMessageId,
       message: `Rejected authentication email request [${out.request?.id}] for [${out.request?.username}]. Existing account factors preserved.`
     });
   }
@@ -1440,6 +1593,15 @@ rootRouter.all('/:route', authenticateMiddleware, async (req: Request, res: Resp
       verification_latency_ms: latencyMs,
       eventType: verdict.eventType
     }
+  });
+});
+
+// Terminal JSON 404 handler for any unmatched multi-segment /api/* path (never fall through to SPA HTML)
+rootRouter.use((req: Request, res: Response) => {
+  return res.status(404).json({
+    success: false,
+    errorCode: 'API_ROUTE_NOT_FOUND',
+    error: `API endpoint not found: ${req.method} ${req.originalUrl}`
   });
 });
 

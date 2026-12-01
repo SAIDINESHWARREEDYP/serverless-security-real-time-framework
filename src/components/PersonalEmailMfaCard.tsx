@@ -3,6 +3,7 @@ import { Mail, ShieldCheck, Send, Clock, RefreshCw, CheckCircle2, AlertTriangle 
 import { AuthSession } from '../types.ts';
 import { getAuthRequestHeaders } from '../utils/authTokenStore.ts';
 import { getGmailAccessToken, normalizeAndValidateAuthEmailClient } from '../utils/gmailMfaDelivery.ts';
+import { parseApiJsonSafe } from '../utils/safeApiJson.ts';
 import { useTheme } from '../context/ThemeContext.tsx';
 
 export interface PersonalEmailMfaCardProps {
@@ -85,8 +86,9 @@ export const PersonalEmailMfaCard: React.FC<PersonalEmailMfaCardProps> = ({
           ...(adminStepUpPassword ? { currentPassword: adminStepUpPassword } : {})
         })
       });
-      const d = await res.json();
-      if (res.ok && d.success) {
+      const parsed = await parseApiJsonSafe(res);
+      const d = parsed.data || {};
+      if (parsed.ok && d.success) {
         setAdminStepUpPassword('');
         setActionMsg(
           d.message ||
@@ -96,6 +98,7 @@ export const PersonalEmailMfaCard: React.FC<PersonalEmailMfaCardProps> = ({
       } else {
         setActionErr(
           d.error ||
+            parsed.error ||
             'Step-up verification or live email delivery failed. Enter your current Admin password (or verify an Admin DO session <5m old) and ensure email delivery is configured.'
         );
       }
@@ -128,8 +131,9 @@ export const PersonalEmailMfaCard: React.FC<PersonalEmailMfaCardProps> = ({
         headers: getAuthRequestHeaders(hdrs),
         body: JSON.stringify({ email: check.normalized })
       });
-      const d = await res.json();
-      if (res.ok && d.success) {
+      const parsed = await parseApiJsonSafe(res);
+      const d = parsed.data || {};
+      if (parsed.ok && d.success) {
         setActionMsg(
           d.verificationEmailSent
             ? `Ownership verification link dispatched to ${check.normalized}. Click the link in Gmail to confirm.`
@@ -137,7 +141,7 @@ export const PersonalEmailMfaCard: React.FC<PersonalEmailMfaCardProps> = ({
         );
         await onRefreshStatus();
       } else {
-        setActionErr(d.error || 'Failed to send administrator verification link.');
+        setActionErr(d.error || parsed.error || 'Failed to send administrator verification link.');
       }
     } catch (err: any) {
       setActionErr(err?.message || 'Network exception.');
@@ -169,8 +173,9 @@ export const PersonalEmailMfaCard: React.FC<PersonalEmailMfaCardProps> = ({
         headers: getAuthRequestHeaders(hdrs),
         body: JSON.stringify({ email: check.normalized })
       });
-      const d = await res.json();
-      if (res.ok && d.success) {
+      const parsed = await parseApiJsonSafe(res);
+      const d = parsed.data || {};
+      if (parsed.ok && d.success) {
         setChangeEmailInput('');
         setActionMsg(
           d.verificationEmailSent
@@ -179,7 +184,7 @@ export const PersonalEmailMfaCard: React.FC<PersonalEmailMfaCardProps> = ({
         );
         await onRefreshStatus();
       } else {
-        setActionErr(d.error || 'Could not submit personal email request.');
+        setActionErr(d.error || parsed.error || 'Could not submit personal email request.');
       }
     } catch (err: any) {
       setActionErr(err?.message || 'Network exception.');
@@ -205,15 +210,16 @@ export const PersonalEmailMfaCard: React.FC<PersonalEmailMfaCardProps> = ({
         headers: getAuthRequestHeaders(hdrs),
         body: JSON.stringify({ requestId: emailStatus.latestRequest.id })
       });
-      const d = await res.json();
-      if (res.ok && d.success) {
+      const parsed = await parseApiJsonSafe(res);
+      const d = parsed.data || {};
+      if (parsed.ok && d.success) {
         setActionMsg(
           d.verificationEmailSent
             ? 'Verification link resent to your pending personal email.'
             : d.deliveryError || 'Verification request refreshed.'
         );
       } else {
-        setActionErr(d.error || 'Could not resend verification link.');
+        setActionErr(d.error || parsed.error || 'Could not resend verification link.');
       }
     } catch (err: any) {
       setActionErr(err?.message || 'Network error.');
@@ -235,15 +241,16 @@ export const PersonalEmailMfaCard: React.FC<PersonalEmailMfaCardProps> = ({
         }),
         body: JSON.stringify({ reason: renewalReason.trim() || undefined })
       });
-      const d = await res.json();
-      if (res.ok && d.success) {
+      const parsed = await parseApiJsonSafe(res);
+      const d = parsed.data || {};
+      if (parsed.ok && d.success) {
         setRenewalReason('');
         setActionMsg(
           '21-day permission renewal submitted to Administrator in real time. Once approved, personal Email MFA continues for another 21 days (TOTP & recovery codes stay usable).'
         );
         await onRefreshStatus();
       } else {
-        setActionErr(d.error || 'Failed to submit 21-day renewal request.');
+        setActionErr(d.error || parsed.error || 'Failed to submit 21-day renewal request.');
       }
     } catch (err: any) {
       setActionErr(err?.message || 'Network error.');
@@ -290,9 +297,19 @@ export const PersonalEmailMfaCard: React.FC<PersonalEmailMfaCardProps> = ({
         <span>
           Default Admin Verification Inbox: <strong className="font-mono">{defaultAdminEmail}</strong>
         </span>
-        <span className="font-mono text-[10px] opacity-85">
-          {isAdmin ? 'Step-Up 10m Link · No 21d Expiry' : 'Personal Gmail requires 21-day Admin permission'}
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          {emailStatus?.providerStatus?.gmailSender && (
+            <span
+              data-testid="personal-card-gmail-status"
+              className="px-2 py-0.5 rounded border border-current/25 font-mono text-[10px]"
+            >
+              Sender: {emailStatus.providerStatus.gmailSender.connectionLabel || 'Not configured'}
+            </span>
+          )}
+          <span className="font-mono text-[10px] opacity-85">
+            {isAdmin ? 'Step-Up 10m Link · No 21d Expiry' : 'Personal Gmail requires 21-day Admin permission'}
+          </span>
+        </div>
       </div>
 
       {actionErr && (

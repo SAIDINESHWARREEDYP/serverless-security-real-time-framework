@@ -2,10 +2,18 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { db } from '../db.ts';
+import {
+  GmailSenderStatusSummary,
+  getGmailSenderStatus,
+  getServerGmailAccessToken,
+  markGmailConnectionError,
+  updateGmailSendLifecycle
+} from './gmailOAuth.service.ts';
+import type { GmailDeliveryLifecycleState } from '../../src/utils/gmailOAuthCrypto.ts';
 
 export const ADMIN_DESIGNATED_EMAIL = 'saidineshreddyp255@gmail.com';
 
-export type EmailPurpose = 'OWNERSHIP_VERIFICATION' | 'LOGIN_OTP' | 'ADMIN_RECOVERY_ALERT';
+export type EmailPurpose = 'OWNERSHIP_VERIFICATION' | 'LOGIN_OTP' | 'ADMIN_RECOVERY_ALERT' | 'APPROVAL_NOTIFICATION';
 
 export interface EmailProviderStatus {
   configured: boolean;
@@ -19,6 +27,7 @@ export interface EmailProviderStatus {
   senderAddress: string;
   oauthClientId: string | null;
   oauthConsentTestingNote: string;
+  gmailSender?: GmailSenderStatusSummary;
 }
 
 export interface SendServerEmailParams {
@@ -40,6 +49,7 @@ export interface SendServerEmailResult {
   error?: string;
   providerErrorCode?: string;
   retryAfterSeconds?: number;
+  deliveryLifecycleState?: GmailDeliveryLifecycleState;
 }
 
 const UNVERIFIED_OR_PLACEHOLDER_DOMAINS = new Set([
@@ -230,13 +240,18 @@ export async function verifyResendSendingDomain(
 }
 
 function getFirebasePublicOAuthClientId(): string | null {
+  const envClientId =
+    process.env.VITE_GOOGLE_OAUTH_CLIENT_ID?.trim() ||
+    process.env.GOOGLE_OAUTH_CLIENT_ID?.trim();
+  if (envClientId && envClientId.endsWith('.apps.googleusercontent.com') && envClientId.length >= 28) {
+    return envClientId;
+  }
   try {
     const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
     if (!fs.existsSync(cfgPath)) return null;
     const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
-    return typeof parsed?.oAuthClientId === 'string' && parsed.oAuthClientId.trim()
-      ? parsed.oAuthClientId.trim()
-      : null;
+    const candidate = typeof parsed?.oAuthClientId === 'string' ? parsed.oAuthClientId.trim() : '';
+    return candidate && candidate.endsWith('.apps.googleusercontent.com') ? candidate : null;
   } catch {
     return null;
   }
@@ -283,27 +298,25 @@ export function maskEmailAddress(email?: string | null): string | null {
   return `${prefix}••••@${domain}`;
 }
 
-export function getEmailProviderStatus(): EmailProviderStatus {
+export function getEmailProviderStatus(appOrigin?: string): EmailProviderStatus {
+  const gmailSender = getGmailSenderStatus(appOrigin);
   const resendConfigured = Boolean(process.env.RESEND_API_KEY?.trim());
   const parsedFrom = parseAndValidateEmailFrom(process.env.EMAIL_FROM);
   const emailFromConfigured = Boolean(parsedFrom.valid && parsedFrom.formattedFrom);
-  const gmailServerOAuthConfigured = Boolean(
-    process.env.GMAIL_CLIENT_ID?.trim() &&
-      process.env.GMAIL_CLIENT_SECRET?.trim() &&
-      process.env.GMAIL_REFRESH_TOKEN?.trim()
-  );
+  const gmailServerOAuthConfigured = Boolean(gmailSender.connected);
 
-  const configuredProvider: EmailProviderStatus['configuredProvider'] = resendConfigured
-    ? 'resend'
-    : gmailServerOAuthConfigured
+  const configuredProvider: EmailProviderStatus['configuredProvider'] = gmailServerOAuthConfigured
     ? 'gmail_oauth2_server'
+    : resendConfigured
+    ? 'resend'
     : 'client_oauth_bridge_required';
 
-  const senderAddress =
-    parsedFrom.address ||
-    process.env.EMAIL_FROM?.trim() ||
-    process.env.GMAIL_SENDER_EMAIL?.trim() ||
-    'security-noreply@zerotrust.local';
+  const senderAddress = gmailServerOAuthConfigured
+    ? gmailSender.connectedEmail || ADMIN_DESIGNATED_EMAIL
+    : parsedFrom.address ||
+      process.env.EMAIL_FROM?.trim() ||
+      process.env.GMAIL_SENDER_EMAIL?.trim() ||
+      'security-noreply@zerotrust.local';
 
   let domainVerificationStatus: EmailProviderStatus['domainVerificationStatus'] = 'not_configured';
   if (resendConfigured) {
@@ -311,7 +324,7 @@ export function getEmailProviderStatus(): EmailProviderStatus {
   }
 
   return {
-    configured: (resendConfigured && emailFromConfigured) || gmailServerOAuthConfigured,
+    configured: gmailServerOAuthConfigured || (resendConfigured && emailFromConfigured),
     configuredProvider,
     resendConfigured,
     emailFromConfigured,
@@ -322,19 +335,20 @@ export function getEmailProviderStatus(): EmailProviderStatus {
     senderAddress,
     oauthClientId: getFirebasePublicOAuthClientId(),
     oauthConsentTestingNote:
-      'If Google OAuth shows Error 403 access_denied (Testing mode), authorize with a registered GCP Test User or configure server-side RESEND_API_KEY + EMAIL_FROM.'
+      'Connect Gmail Sender (saidineshreddyp255@gmail.com) via server-side OAuth (ensure it is added under Google Cloud OAuth Test Users while in Testing mode), or configure RESEND_API_KEY + verified EMAIL_FROM.',
+    gmailSender
   };
 }
 
-export async function getLiveEmailProviderStatus(): Promise<EmailProviderStatus> {
-  const base = getEmailProviderStatus();
+export async function getLiveEmailProviderStatus(appOrigin?: string): Promise<EmailProviderStatus> {
+  const base = getEmailProviderStatus(appOrigin);
   const resendKey = process.env.RESEND_API_KEY?.trim();
   const parsedFrom = parseAndValidateEmailFrom(process.env.EMAIL_FROM);
   if (!resendKey) return base;
   if (!parsedFrom.valid || !parsedFrom.domain) {
     return {
       ...base,
-      configured: false,
+      configured: base.gmailServerOAuthConfigured,
       domainVerified: false,
       domainVerificationStatus: 'missing_email_from'
     };
@@ -342,7 +356,7 @@ export async function getLiveEmailProviderStatus(): Promise<EmailProviderStatus>
   const check = await verifyResendSendingDomain(resendKey, parsedFrom.domain);
   return {
     ...base,
-    configured: check.valid || base.gmailServerOAuthConfigured,
+    configured: base.gmailServerOAuthConfigured || check.valid,
     domainVerified: check.valid,
     domainVerificationStatus: check.domainVerificationStatus
   };
@@ -394,11 +408,13 @@ function recordEmailDeliveryMetadata(entry: {
   provider: string;
   deliveryStatus: 'SENT' | 'FAILED' | 'BLOCKED';
   providerMessageId?: string;
+  errorCode?: string;
   errorDetail?: string;
   idempotencyKey?: string;
 }) {
   try {
     const id = `edlv_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+    const dbPurpose = entry.purpose === 'APPROVAL_NOTIFICATION' ? 'OWNERSHIP_VERIFICATION' : entry.purpose;
     const safeErr = entry.errorDetail
       ? String(entry.errorDetail).replace(/\b\d{6}\b/g, '[REDACTED_OTP]').slice(0, 220)
       : null;
@@ -406,25 +422,55 @@ function recordEmailDeliveryMetadata(entry: {
     db.prepare(
       `INSERT INTO email_delivery_records (
         id, user_id, username, purpose, recipient_email, provider, delivery_status,
-        provider_message_id, error_detail, idempotency_key, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        provider_message_id, error_code, error_detail, idempotency_key, delivery_confirmed, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
     )
       .bind(
         id,
         entry.userId || null,
         entry.username,
-        entry.purpose,
+        dbPurpose,
         entry.recipientEmail,
         entry.provider,
         entry.deliveryStatus,
         entry.providerMessageId || null,
+        entry.errorCode || null,
         safeErr,
         entry.idempotencyKey || null,
         new Date().toISOString()
       )
       .run();
   } catch {
-    // Non-fatal if table not yet migrated in legacy unit test
+    // Non-fatal fallback for legacy schema without new columns
+    try {
+      const id = `edlv_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+      const dbPurpose = entry.purpose === 'APPROVAL_NOTIFICATION' ? 'OWNERSHIP_VERIFICATION' : entry.purpose;
+      const safeErr = entry.errorDetail
+        ? String(entry.errorDetail).replace(/\b\d{6}\b/g, '[REDACTED_OTP]').slice(0, 220)
+        : null;
+      db.prepare(
+        `INSERT INTO email_delivery_records (
+          id, user_id, username, purpose, recipient_email, provider, delivery_status,
+          provider_message_id, error_detail, idempotency_key, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+        .bind(
+          id,
+          entry.userId || null,
+          entry.username,
+          dbPurpose,
+          entry.recipientEmail,
+          entry.provider,
+          entry.deliveryStatus,
+          entry.providerMessageId || null,
+          safeErr,
+          entry.idempotencyKey || null,
+          new Date().toISOString()
+        )
+        .run();
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -466,14 +512,172 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
   const recipient = emailCheck.normalized;
 
   const resendApiKey = process.env.RESEND_API_KEY?.trim();
-  const hasServerGmail = Boolean(
-    process.env.GMAIL_CLIENT_ID?.trim() &&
-      process.env.GMAIL_CLIENT_SECRET?.trim() &&
-      process.env.GMAIL_REFRESH_TOKEN?.trim()
-  );
   const transientToken = params.transientGmailAccessToken?.trim();
 
-  // 1. Server Resend Provider (Strict verified sending domain + credentials validation)
+  // 1. Primary Provider: Server-Side Admin Gmail OAuth2 Sender (DB encrypted credentials or env refresh token)
+  const gmailAuth = await getServerGmailAccessToken();
+  if (gmailAuth.ok) {
+    updateGmailSendLifecycle({ sendStatus: 'SENDING' });
+    try {
+      const rawMime = buildAsciiMimeMessage({
+        to: recipient,
+        from: gmailAuth.senderEmail,
+        subject: params.subject,
+        textBody: params.textBody
+      });
+      const encodedRaw = encodeBase64UrlAscii(rawMime);
+
+      const gmailRes = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${gmailAuth.accessToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ raw: encodedRaw })
+      });
+      const gmailBody: any = await gmailRes.json().catch(() => ({}));
+
+      if (gmailRes.status === 401 || gmailRes.status === 403) {
+        const msg =
+          gmailBody?.error?.message ||
+          'Google Gmail authorization expired or was revoked (HTTP 401/403). Reconnect Gmail Sender in Admin Command Center.';
+        const nextState = gmailRes.status === 403 ? 'ACCESS_REVOKED' : 'TOKEN_EXPIRED';
+        const errCode = gmailRes.status === 403 ? 'GMAIL_ACCESS_REVOKED' : 'GMAIL_TOKEN_EXPIRED';
+        markGmailConnectionError({
+          connectionState: nextState,
+          errorCode: errCode,
+          error: msg
+        });
+        recordEmailDeliveryMetadata({
+          userId: params.userId,
+          username: params.username,
+          purpose: params.purpose,
+          recipientEmail: recipient,
+          provider: 'gmail_oauth2_server',
+          deliveryStatus: 'FAILED',
+          errorCode: errCode,
+          errorDetail: msg,
+          idempotencyKey: params.idempotencyKey
+        });
+        return {
+          success: false,
+          status: gmailRes.status,
+          provider: 'gmail_oauth2_server',
+          error: msg,
+          providerErrorCode: errCode,
+          deliveryLifecycleState: nextState
+        };
+      }
+
+      if (!gmailRes.ok || !gmailBody?.id) {
+        const msg = gmailBody?.error?.message || `Gmail API failed with HTTP ${gmailRes.status}.`;
+        updateGmailSendLifecycle({
+          sendStatus: 'FAILED',
+          errorCode: 'GMAIL_UPSTREAM_FAILURE',
+          error: msg
+        });
+        recordEmailDeliveryMetadata({
+          userId: params.userId,
+          username: params.username,
+          purpose: params.purpose,
+          recipientEmail: recipient,
+          provider: 'gmail_oauth2_server',
+          deliveryStatus: 'FAILED',
+          errorCode: 'GMAIL_UPSTREAM_FAILURE',
+          errorDetail: msg,
+          idempotencyKey: params.idempotencyKey
+        });
+        return {
+          success: false,
+          status: 502,
+          provider: 'gmail_oauth2_server',
+          error: msg,
+          providerErrorCode: 'GMAIL_UPSTREAM_FAILURE',
+          deliveryLifecycleState: 'FAILED'
+        };
+      }
+
+      const messageId = String(gmailBody.id);
+      updateGmailSendLifecycle({
+        sendStatus: 'PROVIDER_ACCEPTED',
+        messageId
+      });
+      recordEmailDeliveryMetadata({
+        userId: params.userId,
+        username: params.username,
+        purpose: params.purpose,
+        recipientEmail: recipient,
+        provider: 'gmail_oauth2_server',
+        deliveryStatus: 'SENT',
+        providerMessageId: messageId,
+        idempotencyKey: params.idempotencyKey
+      });
+      return {
+        success: true,
+        status: 200,
+        provider: 'gmail_oauth2_server',
+        providerMessageId: messageId,
+        deliveryLifecycleState: 'PROVIDER_ACCEPTED'
+      };
+    } catch (err: any) {
+      const msg = err?.message || 'Gmail OAuth delivery exception.';
+      updateGmailSendLifecycle({
+        sendStatus: 'FAILED',
+        errorCode: 'GMAIL_DISPATCH_EXCEPTION',
+        error: msg
+      });
+      recordEmailDeliveryMetadata({
+        userId: params.userId,
+        username: params.username,
+        purpose: params.purpose,
+        recipientEmail: recipient,
+        provider: 'gmail_oauth2_server',
+        deliveryStatus: 'FAILED',
+        errorCode: 'GMAIL_DISPATCH_EXCEPTION',
+        errorDetail: msg,
+        idempotencyKey: params.idempotencyKey
+      });
+      return {
+        success: false,
+        status: 502,
+        provider: 'gmail_oauth2_server',
+        error: msg,
+        providerErrorCode: 'GMAIL_DISPATCH_EXCEPTION',
+        deliveryLifecycleState: 'FAILED'
+      };
+    }
+  } else if (!gmailAuth.ok && 'configured' in gmailAuth && gmailAuth.configured && !resendApiKey && !transientToken) {
+    const gmailErr = gmailAuth as {
+      ok: false;
+      configured: boolean;
+      status: number;
+      errorCode: string;
+      error: string;
+      connectionState: any;
+    };
+    // Stored Gmail OAuth was configured but expired/revoked — surface exact failure state fail-closed
+    recordEmailDeliveryMetadata({
+      userId: params.userId,
+      username: params.username,
+      purpose: params.purpose,
+      recipientEmail: recipient,
+      provider: 'gmail_oauth2_server',
+      deliveryStatus: 'FAILED',
+      errorCode: gmailErr.errorCode,
+      errorDetail: gmailErr.error,
+      idempotencyKey: params.idempotencyKey
+    });
+    return {
+      success: false,
+      status: gmailErr.status,
+      provider: 'gmail_oauth2_server',
+      error: gmailErr.error,
+      providerErrorCode: gmailErr.errorCode,
+      deliveryLifecycleState: gmailErr.connectionState
+    };
+  }
+
+  // 2. Fallback Provider: Server Resend Provider (Strict verified sending domain + credentials validation)
   if (resendApiKey) {
     const parsedFrom = parseAndValidateEmailFrom(process.env.EMAIL_FROM);
     if (!parsedFrom.valid || !parsedFrom.formattedFrom || !parsedFrom.domain) {
@@ -485,6 +689,7 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
         recipientEmail: recipient,
         provider: 'resend',
         deliveryStatus: 'FAILED',
+        errorCode: 'EMAIL_FROM_UNVERIFIED_OR_MISSING',
         errorDetail: msg,
         idempotencyKey: params.idempotencyKey
       });
@@ -493,7 +698,8 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
         status: 503,
         provider: 'resend',
         error: msg,
-        providerErrorCode: 'EMAIL_FROM_UNVERIFIED_OR_MISSING'
+        providerErrorCode: 'EMAIL_FROM_UNVERIFIED_OR_MISSING',
+        deliveryLifecycleState: 'FAILED'
       };
     }
 
@@ -507,6 +713,7 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
         recipientEmail: recipient,
         provider: 'resend',
         deliveryStatus: 'FAILED',
+        errorCode: domainCheck.errorCode || 'RESEND_DOMAIN_NOT_VERIFIED',
         errorDetail: errMsg,
         idempotencyKey: params.idempotencyKey
       });
@@ -515,7 +722,8 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
         status: domainCheck.status,
         provider: 'resend',
         error: errMsg,
-        providerErrorCode: domainCheck.errorCode || 'RESEND_DOMAIN_NOT_VERIFIED'
+        providerErrorCode: domainCheck.errorCode || 'RESEND_DOMAIN_NOT_VERIFIED',
+        deliveryLifecycleState: 'FAILED'
       };
     }
 
@@ -566,6 +774,7 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
           recipientEmail: recipient,
           provider: 'resend',
           deliveryStatus: 'FAILED',
+          errorCode: providerErrorCode,
           errorDetail: msg,
           idempotencyKey: params.idempotencyKey
         });
@@ -575,7 +784,8 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
           provider: 'resend',
           error: msg,
           providerErrorCode,
-          ...(retryAfterSeconds ? { retryAfterSeconds } : {})
+          ...(retryAfterSeconds ? { retryAfterSeconds } : {}),
+          deliveryLifecycleState: 'FAILED'
         };
       }
 
@@ -594,7 +804,8 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
         success: true,
         status: 200,
         provider: 'resend',
-        providerMessageId: messageId
+        providerMessageId: messageId,
+        deliveryLifecycleState: 'PROVIDER_ACCEPTED'
       };
     } catch (err: any) {
       const msg = err?.message || 'Network failure connecting to Resend API.';
@@ -605,6 +816,7 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
         recipientEmail: recipient,
         provider: 'resend',
         deliveryStatus: 'FAILED',
+        errorCode: 'RESEND_NETWORK_ERROR',
         errorDetail: msg,
         idempotencyKey: params.idempotencyKey
       });
@@ -613,25 +825,18 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
         status: 502,
         provider: 'resend',
         error: msg,
-        providerErrorCode: 'RESEND_NETWORK_ERROR'
+        providerErrorCode: 'RESEND_NETWORK_ERROR',
+        deliveryLifecycleState: 'FAILED'
       };
     }
   }
 
-  // 2. Server Gmail OAuth2 Refresh Token OR Transient User-Authorized Gmail Access Token
-  if (hasServerGmail || transientToken) {
-    const providerLabel: 'gmail_oauth2_server' | 'gmail_oauth_bridge' = hasServerGmail
-      ? 'gmail_oauth2_server'
-      : 'gmail_oauth_bridge';
-    let accessToken = transientToken || '';
+  // 3. Transient User-Authorized Gmail OAuth Access Token Bridge (legacy/client bridge fallback)
+  if (transientToken) {
+    const providerLabel = 'gmail_oauth_bridge' as const;
     try {
-      if (hasServerGmail) {
-        accessToken = await exchangeGoogleRefreshToken();
-      }
-
       const rawMime = buildAsciiMimeMessage({
         to: recipient,
-        from: hasServerGmail ? process.env.GMAIL_SENDER_EMAIL?.trim() : undefined,
         subject: params.subject,
         textBody: params.textBody
       });
@@ -640,7 +845,7 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
       const gmailRes = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${accessToken}`,
+          Authorization: `Bearer ${transientToken}`,
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({ raw: encodedRaw })
@@ -650,7 +855,7 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
       if (gmailRes.status === 401 || gmailRes.status === 403) {
         const msg =
           gmailBody?.error?.message ||
-          'Google Gmail authorization expired or lacks gmail.send permission (HTTP 401/403). Authorize with an approved Google Test User or configure server RESEND_API_KEY.';
+          'Google Gmail authorization expired or lacks gmail.send permission (HTTP 401/403).';
         recordEmailDeliveryMetadata({
           userId: params.userId,
           username: params.username,
@@ -658,6 +863,7 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
           recipientEmail: recipient,
           provider: providerLabel,
           deliveryStatus: 'FAILED',
+          errorCode: 'GMAIL_OAUTH_EXPIRED_OR_DENIED',
           errorDetail: msg,
           idempotencyKey: params.idempotencyKey
         });
@@ -666,7 +872,8 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
           status: 401,
           provider: providerLabel,
           error: msg,
-          providerErrorCode: 'GMAIL_OAUTH_EXPIRED_OR_DENIED'
+          providerErrorCode: 'GMAIL_OAUTH_EXPIRED_OR_DENIED',
+          deliveryLifecycleState: gmailRes.status === 403 ? 'ACCESS_REVOKED' : 'TOKEN_EXPIRED'
         };
       }
 
@@ -679,6 +886,7 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
           recipientEmail: recipient,
           provider: providerLabel,
           deliveryStatus: 'FAILED',
+          errorCode: 'GMAIL_UPSTREAM_FAILURE',
           errorDetail: msg,
           idempotencyKey: params.idempotencyKey
         });
@@ -687,7 +895,8 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
           status: 502,
           provider: providerLabel,
           error: msg,
-          providerErrorCode: 'GMAIL_UPSTREAM_FAILURE'
+          providerErrorCode: 'GMAIL_UPSTREAM_FAILURE',
+          deliveryLifecycleState: 'FAILED'
         };
       }
 
@@ -706,7 +915,8 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
         success: true,
         status: 200,
         provider: providerLabel,
-        providerMessageId: messageId
+        providerMessageId: messageId,
+        deliveryLifecycleState: 'PROVIDER_ACCEPTED'
       };
     } catch (err: any) {
       const msg = err?.message || 'Gmail OAuth delivery exception.';
@@ -717,6 +927,7 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
         recipientEmail: recipient,
         provider: providerLabel,
         deliveryStatus: 'FAILED',
+        errorCode: 'GMAIL_DISPATCH_EXCEPTION',
         errorDetail: msg,
         idempotencyKey: params.idempotencyKey
       });
@@ -725,14 +936,15 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
         status: 502,
         provider: providerLabel,
         error: msg,
-        providerErrorCode: 'GMAIL_DISPATCH_EXCEPTION'
+        providerErrorCode: 'GMAIL_DISPATCH_EXCEPTION',
+        deliveryLifecycleState: 'FAILED'
       };
     }
   }
 
-  // 3. Fail Closed: No Email Provider Configured
+  // 4. Fail Closed: No Email Provider Configured
   const unconfiguredMsg =
-    'Server email provider is not configured (no RESEND_API_KEY or GMAIL_REFRESH_TOKEN) and no authorized Gmail OAuth token was supplied. Configure server email credentials or sign in with an approved Google Test User.';
+    'Server email provider is not configured (connect Gmail Sender OAuth or configure RESEND_API_KEY + verified EMAIL_FROM).';
   recordEmailDeliveryMetadata({
     userId: params.userId,
     username: params.username,
@@ -740,6 +952,7 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
     recipientEmail: recipient,
     provider: 'unconfigured',
     deliveryStatus: 'FAILED',
+    errorCode: 'EMAIL_PROVIDER_NOT_CONFIGURED',
     errorDetail: unconfiguredMsg,
     idempotencyKey: params.idempotencyKey
   });
@@ -748,7 +961,8 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
     status: 503,
     provider: 'unconfigured',
     error: unconfiguredMsg,
-    providerErrorCode: 'EMAIL_PROVIDER_NOT_CONFIGURED'
+    providerErrorCode: 'EMAIL_PROVIDER_NOT_CONFIGURED',
+    deliveryLifecycleState: 'NOT_CONFIGURED'
   };
 }
 

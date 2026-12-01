@@ -119,9 +119,16 @@ export interface SecurityAuditLog {
 
 export interface RealtimeTelemetrySnapshot {
   connectionStatus: 'LIVE_STREAMING' | 'POLLING_FALLBACK' | 'RECONNECTING';
+  uiConnectionStatus?: 'connected' | 'syncing' | 'reconnecting';
   lastServerTime: string;
   streamEventsCount: number;
   reconnectAttempts: number;
+  nextRetryDelayMs?: number | null;
+  nextRetryInSeconds?: number | null;
+  reconnectionIn?: number | null;
+  retryDeadlineAt?: number | null;
+  isOnline?: boolean;
+  reconnectNow?: () => void;
   isLive: boolean;
 }
 
