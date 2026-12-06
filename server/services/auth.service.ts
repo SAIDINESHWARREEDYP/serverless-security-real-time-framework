@@ -996,7 +996,7 @@ class AuthService {
     deliveryMode: string;
     gmailMessageId?: string;
     errorDetail?: string;
-  }): { success: boolean; status?: number; error?: string } {
+  }): { success: boolean; status: number; errorCode: string; error: string } {
     let targetUsername = params.authenticatedUsername || '';
 
     if (!targetUsername && params.mfaChallengeId) {
@@ -1010,26 +1010,24 @@ class AuthService {
       }
     }
 
-    if (!targetUsername) {
-      return { success: false, status: 401, error: 'Active session or valid MFA challenge required to log Gmail dispatch.' };
-    }
-
-    const cleanRecipient = (params.recipientEmail || '').trim();
-    const isSent = params.deliveryStatus === 'SENT';
-
+    const auditActor = targetUsername || 'anonymous';
     auditRepository.record({
-      username: targetUsername,
+      username: auditActor,
       requested_function: '/api/auth/mfa/gmail-dispatch-audit',
-      calculated_risk: isSent ? 5 : 25,
-      status: isSent ? 'ALLOWED' : 'BLOCKED',
-      reason: isSent
-        ? `[EMAIL DISPATCH LOGGED] Delivery confirmed to ${cleanRecipient ? maskEmailAddress(cleanRecipient) : 'configured recipient'} (mode=${params.deliveryMode}${params.gmailMessageId ? `, msgId=${params.gmailMessageId}` : ''}).`
-        : `[EMAIL DISPATCH FAILED] Failed to dispatch verification email (${params.errorDetail || 'delivery error'}).`,
-      verification_latency_ms: 0.7,
-      event_type: isSent ? 'MFA_GMAIL_DISPATCHED' : 'MFA_GMAIL_DISPATCH_FAILED'
+      calculated_risk: 85,
+      status: 'BLOCKED',
+      reason: `[CLIENT AUDIT FORGERY BLOCKED] Rejected client-submitted email delivery audit claim (status=${params.deliveryStatus}${params.gmailMessageId ? `, claimedMsgId=${params.gmailMessageId}` : ''}). Only authoritative server-side dispatchers record delivery state.`,
+      verification_latency_ms: 0.5,
+      event_type: 'CLIENT_AUDIT_FORGERY_BLOCKED'
     });
 
-    return { success: true };
+    return {
+      success: false,
+      status: 410,
+      errorCode: 'AUTHORITATIVE_SERVER_AUDIT_ONLY',
+      error:
+        'Client-manufactured email delivery audits are disabled. Authoritative email delivery telemetry is recorded exclusively by server-side dispatch endpoints.'
+    };
   }
 
   public resetMfaEnrollment(targetUsernameOrId: string, adminUsername: string) {

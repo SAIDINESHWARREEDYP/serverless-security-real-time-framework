@@ -74,27 +74,51 @@ class VerificationService {
     const p = (payloadStr || '').toLowerCase();
     const matchedIndicators: string[] = [];
 
-    // 1. Cloud Metadata SSRF (AWS IMDS, GCP metadata, Azure, K8s secrets)
-    if (
+    // 1. Cloud Metadata, RFC1918 Private Address, DNS Rebinding & Scheme SSRF
+    const hasDnsRebindingOrInternalUrl =
+      /https?:\/\/[^/\s]*(?:\.nip\.io|\.xip\.io|\.sslip\.io|\.localtest\.me|\.internal)(?:[:\/]|$)/i.test(payloadStr);
+    const hasPrivateOrLoopbackUrl =
+      /https?:\/\/(?:127\.0\.0\.1|\[::1\]|0\.0\.0\.0|localhost|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})(?:[:\/]|$)/i.test(
+        payloadStr
+      );
+    const hasCloudMetadataSsrf =
       p.includes('169.254.169.254') ||
+      p.includes('169.254.170.2') ||
+      p.includes('100.100.100.200') ||
+      p.includes('::ffff:169.254.169.254') ||
+      p.includes('::ffff:a9fe:a9fe') ||
+      p.includes('fd00:ec2::254') ||
+      p.includes('[fe80::') ||
       p.includes('metadata.google.internal') ||
+      p.includes('metadata.azure.com') ||
       p.includes('computemetadata/v1') ||
       p.includes('kubernetes.io') ||
       p.includes('latest/meta-data') ||
       p.includes('0xa9.0xfe.0xa9.0xfe') ||
+      p.includes('0xa9fea9fe') ||
+      p.includes('0251.0376.0251.0376') ||
       p.includes('2852039166') ||
-      p.includes('/var/run/secrets')
-    ) {
+      p.includes('/var/run/secrets') ||
+      hasDnsRebindingOrInternalUrl ||
+      hasPrivateOrLoopbackUrl ||
+      /(?:file:\/\/\/|gopher:\/\/|dict:\/\/)/i.test(payloadStr);
+
+    if (hasCloudMetadataSsrf) {
       matchedIndicators.push('Cloud Metadata / IMDS SSRF Signature');
-      if (p.includes('169.254.169.254') || p.includes('2852039166')) matchedIndicators.push('Link-Local IMDS Probe (169.254.169.254)');
+      if (p.includes('169.254.169.254') || p.includes('2852039166') || p.includes('a9fe') || p.includes('fd00:ec2::254')) {
+        matchedIndicators.push('Link-Local / IPv6 IMDS Probe (169.254.169.254)');
+      }
       if (p.includes('metadata.google.internal')) matchedIndicators.push('GCP Internal Metadata DNS Probe');
+      if (hasDnsRebindingOrInternalUrl) matchedIndicators.push('DNS Rebinding / Internal Hostname SSRF Probe');
+      if (hasPrivateOrLoopbackUrl) matchedIndicators.push('Private RFC1918 / Loopback Redirect SSRF Probe');
+      if (/(?:file:\/\/\/|gopher:\/\/|dict:\/\/)/i.test(payloadStr)) matchedIndicators.push('Unsafe Non-HTTP Scheme SSRF Probe');
       return {
         threatDetected: true,
         threatCategory: 'CLOUD_METADATA_SSRF',
         severity: 'CRITICAL',
         penaltyScore: 95,
         matchedIndicators,
-        explanation: 'Cloud Metadata / SSRF probe targeting IAM credentials or service account tokens.'
+        explanation: 'Cloud Metadata / SSRF probe targeting IAM credentials, internal hosts, or private network addresses.'
       };
     }
 

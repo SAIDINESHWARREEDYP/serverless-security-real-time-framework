@@ -3,12 +3,12 @@
 [![Zero-Trust Architecture](https://img.shields.io/badge/Architecture-Zero--Trust-blue.svg)](#)
 [![TypeScript](https://img.shields.io/badge/Language-TypeScript%205.x-blue)](#)
 [![Cloudflare Workers & D1](https://img.shields.io/badge/Runtime-Cloudflare%20Workers%20%2B%20D1-orange)](#)
-[![Test Suite](https://img.shields.io/badge/Tests-55%2F55%20Passed%20(100%25)-brightgreen)](#)
+[![Test Suite](https://img.shields.io/badge/Tests-16%2F16%20Suites%20Passed%20(100%25)-brightgreen)](#)
 [![Security Hardening](https://img.shields.io/badge/Security-Fail--Closed%20%7C%20OWASP%20Top%2010-emerald)](#)
 
 ## Overview
 
-The **Integrated Real-Time Security Verification Framework** is an enterprise-grade cloud security platform engineered for serverless microservices and edge compute runtimes. It enforces an in-line **15-Step Security Verification Pipeline** that validates requests before invoking business logic (reproducible `npm run benchmark` measurements: $1.140\text{–}1.300\text{ ms}$ isolated pipeline mean, $1.577\text{–}1.622\text{ ms}$ Express gateway header latency, and $7.088\text{–}7.589\text{ ms}$ end-to-end HTTP round-trip).
+The **Integrated Real-Time Security Verification Framework** is an enterprise-grade cloud security platform engineered for serverless microservices and edge compute runtimes. It enforces an in-line **15-Step Security Verification Pipeline** before invoking business logic (reproducible `npm run benchmark` measurements: `2.524 ms` p50 / `4.069 ms` mean isolated pipeline, `1.861 ms` p50 / `2.280 ms` mean Express gateway header, and `5.174 ms` p50 / `7.083 ms` mean end-to-end HTTP ALLOW round-trip on local `node:sqlite` WAL).
 
 ---
 
@@ -41,7 +41,7 @@ The **Integrated Real-Time Security Verification Framework** is an enterprise-gr
    - Full incident response lifecycle management (Open, Investigating, Contained, Resolved).
 
 6. **Interactive Zero-Trust Frontend**:
-   - Command Center, Interactive Security Timeline, Function Inventory, Invocation Explorer, 15-Step Pipeline Trace Viewer, Threat Center, Incident Console, User Database, RBAC Console, Policy Management, Simulation Workbench, and Health & Risk Analytics featuring a 50-log historical risk trend Recharts line graph and a real-time **Threat Heatmap** (`Time × Function` and `Vector × Function` intensity coordinate mapping with forensic drill-down).
+   - Command Center, Interactive Security Timeline, Function Inventory, Invocation Explorer, 15-Step Pipeline Trace Viewer, Threat Center, Incident Console, User Database, RBAC Console, Policy Management, Simulation Workbench (`Run SMTP Connectivity Test`), Architecture view (live D1 Health widget + interactive D3-SVG `Users`/`AuditLogs`/`Rules` schema diagram), Audit Log Stream (`username` search + `ALLOWED`/`BLOCKED` filtering + JSON export), and Health & Risk Analytics featuring a 50-log historical risk trend Recharts line graph, live **Gmail Integration** OAuth monitor (`CONNECTED`/`DISCONNECTED`), **User Risk Distribution** D3 bar chart, and real-time **Threat Heatmap**.
 
 ---
 
@@ -51,16 +51,17 @@ The **Integrated Real-Time Security Verification Framework** is an enterprise-gr
 # 1. Install dependencies
 npm install
 
-# 2. Run all 8 automated security test suites (44 baseline + 6 recovery/D1/UI + 5 pre-finalization audit = 55 tests)
+# 2. Run all 16 automated security test suites (Express + Local Worker D1 + React 19 UI + Remediations)
 npm test
 
-# 3. Run reproducible latency benchmark (isolated SQLite WAL)
+# 3. Run reproducible 5-mode latency benchmark (isolated /tmp SQLite WAL)
 npm run benchmark
 
-# 4. Run development server (Port 3000)
-npm run dev
+# 4. Inspect legacy NULL-hash audit records & optional epoch baseline (read-only by default)
+npm run audit:baseline -- --inspect
 
-# 5. Build for production
+# 5. Run development server (Port 3000) & production build
+npm run dev
 npm run build
 ```
 
@@ -85,7 +86,7 @@ To demonstrate the platform safely without exposing production secrets:
 - [SOURCE_TO_CLAIM_VERIFICATION_MATRIX.md](./SOURCE_TO_CLAIM_VERIFICATION_MATRIX.md): Traceability matrix verifying claims against source code
 - [BASE_PAPER_VS_PROPOSED_PROJECT_COMPARISON.md](./BASE_PAPER_VS_PROPOSED_PROJECT_COMPARISON.md): Detailed comparison against Shin et al.
 - [CITATION_AND_REFERENCE_AUDIT.md](./CITATION_AND_REFERENCE_AUDIT.md): Complete IEEE citation audit with RFC specifications
-- [TEST_RESULTS.md](./TEST_RESULTS.md): Execution logs across all 55 automated tests (44 core + 6 recovery/D1/`ThreatHeatmap`/UI/real-time + 5 pre-finalization verification) and [PERFORMANCE_EVALUATION.md](./PERFORMANCE_EVALUATION.md) (`npm run benchmark`)
+- [TEST_RESULTS.md](./TEST_RESULTS.md): Execution logs across all 16 automated test suites (`npm test`), [SOURCE_TO_FEATURE_INVENTORY.md](./SOURCE_TO_FEATURE_INVENTORY.md), and [PERFORMANCE_EVALUATION.md](./PERFORMANCE_EVALUATION.md) (`npm run benchmark`)
 - [FINAL_SECURITY_REMEDIATION_REPORT.md](./FINAL_SECURITY_REMEDIATION_REPORT.md): Security audit and remediation verification report
 - [FINAL_PROJECT_ACCEPTANCE_REPORT.md](./FINAL_PROJECT_ACCEPTANCE_REPORT.md): Formal capstone acceptance sign-off
 - [VIVA_PREPARATION_GUIDE.md](./VIVA_PREPARATION_GUIDE.md): Technical defense questions and answers for external examination

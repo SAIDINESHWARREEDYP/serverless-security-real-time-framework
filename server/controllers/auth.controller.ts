@@ -4,7 +4,8 @@ import { emailAuthService } from '../services/emailAuth.service.ts';
 import {
   getEmailProviderStatus,
   getLiveEmailProviderStatus,
-  normalizeAndValidateEmail
+  normalizeAndValidateEmail,
+  runSmtpConnectivityTest as executeSmtpConnectivityTest
 } from '../services/emailDelivery.service.ts';
 import { userRepository } from '../repositories/user.repository.ts';
 import { validateUsername, validatePassword, validateTotpCode } from '../validators/auth.validator.ts';
@@ -297,10 +298,18 @@ export const authController = {
     });
 
     if (!out.success) {
-      return res.status(out.status || 401).json({ success: false, error: out.error });
+      return res.status(out.status || 410).json({
+        success: false,
+        errorCode: out.errorCode || 'AUTHORITATIVE_SERVER_AUDIT_ONLY',
+        error: out.error
+      });
     }
 
-    return res.json({ success: true });
+    return res.status(410).json({
+      success: false,
+      errorCode: 'AUTHORITATIVE_SERVER_AUDIT_ONLY',
+      error: 'Client-manufactured email delivery audits are disabled.'
+    });
   },
 
   async sendEmailMfaOtp(req: Request, res: Response) {
@@ -825,5 +834,19 @@ export const authController = {
         status: req.session.status
       } : undefined
     });
+  },
+
+  async runSmtpConnectivityTest(req: Request, res: Response) {
+    if (!req.user) {
+      return res.status(401).json({ success: false, error: 'Authentication required.' });
+    }
+    const out = await executeSmtpConnectivityTest({
+      userId: req.user.id,
+      username: req.user.username,
+      role: req.user.role,
+      appOrigin: getAppOrigin(req),
+      transientGmailAccessToken: extractTransientGmailToken(req)
+    });
+    return res.status(out.status || (out.success ? 200 : 503)).json(out);
   }
 };

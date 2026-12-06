@@ -1,17 +1,52 @@
 import { Request, Response } from 'express';
 import { auditRepository } from '../repositories/audit.repository.ts';
 
+import { db } from '../db.ts';
+
+const OPS_AUDIT_READ_ROLES = new Set([
+  'Admin',
+  'Super Administrator',
+  'Security Administrator',
+  'Security Analyst',
+  'Auditor'
+]);
+
 export const auditController = {
   getEvents(req: Request, res: Response) {
-    const limit = parseInt((req.query.limit as string) || '50', 10);
-    const offset = parseInt((req.query.offset as string) || '0', 10);
-    const events = auditRepository.getEvents(limit, offset);
+    const limit = Math.max(1, Math.min(200, parseInt((req.query.limit as string) || '50', 10) || 50));
+    const offset = Math.max(0, parseInt((req.query.offset as string) || '0', 10) || 0);
+    const callerRole = req.user?.role || '';
+
+    if (OPS_AUDIT_READ_ROLES.has(callerRole)) {
+      const events = auditRepository.getEvents(limit, offset);
+      return res.json({
+        success: true,
+        totalCount: auditRepository.getTotalCount(),
+        count: events.length,
+        chainStatus: 'VALID_SHA256_INTEGRITY',
+        events,
+        logs: events
+      });
+    }
+
+    const callerUsername = req.user?.username || '';
+    const rows = db
+      .prepare('SELECT * FROM audit_events WHERE LOWER(username) = LOWER(?) ORDER BY id DESC LIMIT ? OFFSET ?')
+      .bind(callerUsername, limit, offset)
+      .all().results;
+    const totalRow = db
+      .prepare('SELECT COUNT(*) as c FROM audit_events WHERE LOWER(username) = LOWER(?)')
+      .bind(callerUsername)
+      .first<{ c: number }>();
+
     return res.json({
       success: true,
-      totalCount: auditRepository.getTotalCount(),
-      count: events.length,
+      scopedToCaller: true,
+      totalCount: Number(totalRow?.c || 0),
+      count: rows.length,
       chainStatus: 'VALID_SHA256_INTEGRITY',
-      events
+      events: rows,
+      logs: rows
     });
   },
 
@@ -102,7 +137,41 @@ export const auditController = {
   },
 
   clearEvents(req: Request, res: Response) {
+    if (process.env.NODE_ENV === 'production' || process.env.ENVIRONMENT === 'production') {
+      auditRepository.record({
+        username: req.user?.username || 'unknown',
+        requested_function: '/api/v1/audit/clear',
+        calculated_risk: 95,
+        status: 'BLOCKED',
+        reason: '[PRODUCTION SAFE-GUARD] Blocked destructive /api/v1/audit/clear in production runtime.',
+        verification_latency_ms: 0.5,
+        event_type: 'SECURITY_POLICY_VIOLATION'
+      });
+      return res.status(403).json({
+        success: false,
+        errorCode: 'DESTRUCTIVE_RESET_BLOCKED_IN_PRODUCTION',
+        error: 'Clearing the audit ledger is disabled in production environments.'
+      });
+    }
+    const confirmed = req.body?.confirm === true || req.header('X-Confirm-Destructive-Action') === 'CONFIRM';
+    if (!confirmed) {
+      return res.status(400).json({
+        success: false,
+        errorCode: 'DESTRUCTIVE_CONFIRMATION_REQUIRED',
+        error: 'Explicit confirmation ({ confirm: true } or X-Confirm-Destructive-Action: CONFIRM) is required.'
+      });
+    }
+    const actor = req.user?.username || 'secops_admin';
     auditRepository.clear();
+    auditRepository.record({
+      username: actor,
+      requested_function: '/api/v1/audit/clear',
+      calculated_risk: 25,
+      status: 'ALLOWED',
+      reason: `[AUDIT LEDGER CLEARED] Non-production audit clear executed by Administrator [${actor}].`,
+      verification_latency_ms: 0.8,
+      event_type: 'AUDIT_LEDGER_CLEARED'
+    });
     return res.json({ success: true, message: 'Audit ledger re-initialized to baseline.' });
   }
 };

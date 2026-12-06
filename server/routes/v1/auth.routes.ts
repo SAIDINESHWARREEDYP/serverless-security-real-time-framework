@@ -25,6 +25,7 @@ router.get('/email/status', authenticateMiddleware, authController.getMyEmailSta
 router.post('/email/change-request', authenticateMiddleware, authController.requestEmailChange);
 router.post('/email/resend-verification', authenticateMiddleware, authController.resendEmailVerification);
 router.get('/email/provider-status', authController.getEmailProviderStatus);
+router.post('/email/connectivity-test', authenticateMiddleware, authController.runSmtpConnectivityTest);
 router.post('/register', authController.register);
 router.post('/revoke-session', authenticateMiddleware, authController.revokeSession);
 router.post('/change-password', authenticateMiddleware, authController.changePassword);

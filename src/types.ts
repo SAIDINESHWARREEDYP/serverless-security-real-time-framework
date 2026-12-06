@@ -101,6 +101,7 @@ export interface FunctionRule {
   id: number;
   current_function: string;
   allowed_next_function: string;
+  active?: boolean;
 }
 
 export interface SecurityAuditLog {

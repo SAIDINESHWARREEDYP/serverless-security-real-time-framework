@@ -9,7 +9,11 @@ import {
   markGmailConnectionError,
   updateGmailSendLifecycle
 } from './gmailOAuth.service.ts';
-import type { GmailDeliveryLifecycleState } from '../../src/utils/gmailOAuthCrypto.ts';
+import {
+  type GmailDeliveryLifecycleState,
+  parseNormalizedEmailFromConfig,
+  redactSensitiveAuthText
+} from '../../src/utils/gmailOAuthCrypto.ts';
 
 export const ADMIN_DESIGNATED_EMAIL = 'saidineshreddyp255@gmail.com';
 
@@ -80,30 +84,25 @@ export function parseAndValidateEmailFrom(rawFrom?: string | null): {
   domain?: string;
   error?: string;
 } {
-  const raw = typeof rawFrom === 'string' ? rawFrom.trim() : '';
-  if (!raw) {
+  const parsed = parseNormalizedEmailFromConfig(rawFrom);
+  if (!parsed.configured) {
     return {
       valid: false,
       error: 'EMAIL_FROM is not configured. Set EMAIL_FROM to an address on a Resend-verified sending domain.'
     };
   }
-  if (/[\r\n\0\x01-\x1F\x7F]/.test(raw)) {
-    return { valid: false, error: 'EMAIL_FROM contains invalid control characters.' };
+  if (!parsed.valid) {
+    return {
+      valid: false,
+      error: parsed.error || 'EMAIL_FROM address is invalid: Please provide a valid RFC-compliant email address.'
+    };
   }
 
-  let displayName = '';
-  let addrPart = raw;
-  const angleMatch = raw.match(/^(.*)<([^<>]+)>$/);
-  if (angleMatch) {
-    displayName = angleMatch[1].trim().replace(/^["']|["']$/g, '').replace(/[<>"]/g, '').trim();
-    addrPart = angleMatch[2].trim();
-  }
-
-  const addrCheck = normalizeAndValidateEmail(addrPart);
+  const addrCheck = normalizeAndValidateEmail(parsed.address);
   if (!addrCheck.valid || !addrCheck.normalized) {
     return {
       valid: false,
-      error: `EMAIL_FROM address is invalid: ${addrCheck.error || 'malformed syntax'}`
+      error: `EMAIL_FROM address is invalid: ${addrCheck.error || 'Please provide a valid RFC-compliant email address.'}`
     };
   }
 
@@ -126,7 +125,7 @@ export function parseAndValidateEmailFrom(rawFrom?: string | null): {
     };
   }
 
-  const formattedFrom = displayName ? `${displayName} <${address}>` : address;
+  const formattedFrom = parsed.displayName ? `${parsed.displayName} <${address}>` : address;
   return { valid: true, formattedFrom, address, domain };
 }
 
@@ -307,7 +306,7 @@ export function getEmailProviderStatus(appOrigin?: string): EmailProviderStatus 
 
   const configuredProvider: EmailProviderStatus['configuredProvider'] = gmailServerOAuthConfigured
     ? 'gmail_oauth2_server'
-    : resendConfigured
+    : resendConfigured && emailFromConfigured
     ? 'resend'
     : 'client_oauth_bridge_required';
 
@@ -349,14 +348,21 @@ export async function getLiveEmailProviderStatus(appOrigin?: string): Promise<Em
     return {
       ...base,
       configured: base.gmailServerOAuthConfigured,
+      configuredProvider: base.gmailServerOAuthConfigured ? 'gmail_oauth2_server' : 'client_oauth_bridge_required',
       domainVerified: false,
       domainVerificationStatus: 'missing_email_from'
     };
   }
   const check = await verifyResendSendingDomain(resendKey, parsedFrom.domain);
+  const configured = base.gmailServerOAuthConfigured || check.valid;
   return {
     ...base,
-    configured: base.gmailServerOAuthConfigured || check.valid,
+    configured,
+    configuredProvider: base.gmailServerOAuthConfigured
+      ? 'gmail_oauth2_server'
+      : check.valid
+      ? 'resend'
+      : 'client_oauth_bridge_required',
     domainVerified: check.valid,
     domainVerificationStatus: check.domainVerificationStatus
   };
@@ -415,9 +421,7 @@ function recordEmailDeliveryMetadata(entry: {
   try {
     const id = `edlv_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
     const dbPurpose = entry.purpose === 'APPROVAL_NOTIFICATION' ? 'OWNERSHIP_VERIFICATION' : entry.purpose;
-    const safeErr = entry.errorDetail
-      ? String(entry.errorDetail).replace(/\b\d{6}\b/g, '[REDACTED_OTP]').slice(0, 220)
-      : null;
+    const safeErr = entry.errorDetail ? redactSensitiveAuthText(entry.errorDetail).slice(0, 220) : null;
 
     db.prepare(
       `INSERT INTO email_delivery_records (
@@ -445,9 +449,7 @@ function recordEmailDeliveryMetadata(entry: {
     try {
       const id = `edlv_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
       const dbPurpose = entry.purpose === 'APPROVAL_NOTIFICATION' ? 'OWNERSHIP_VERIFICATION' : entry.purpose;
-      const safeErr = entry.errorDetail
-        ? String(entry.errorDetail).replace(/\b\d{6}\b/g, '[REDACTED_OTP]').slice(0, 220)
-        : null;
+      const safeErr = entry.errorDetail ? redactSensitiveAuthText(entry.errorDetail).slice(0, 220) : null;
       db.prepare(
         `INSERT INTO email_delivery_records (
           id, user_id, username, purpose, recipient_email, provider, delivery_status,
@@ -969,17 +971,153 @@ export async function sendServerEmail(params: SendServerEmailParams): Promise<Se
 export function listRecentDeliveryRecords(limit = 50, userIdFilter?: string) {
   const safeLimit = Math.max(1, Math.min(200, limit));
   try {
-    if (userIdFilter) {
-      return db
-        .prepare('SELECT * FROM email_delivery_records WHERE user_id = ? ORDER BY created_at DESC LIMIT ?')
-        .bind(userIdFilter, safeLimit)
-        .all().results;
-    }
-    return db
-      .prepare('SELECT * FROM email_delivery_records ORDER BY created_at DESC LIMIT ?')
-      .bind(safeLimit)
-      .all().results;
+    const rows = userIdFilter
+      ? (db
+          .prepare('SELECT id, user_id, username, recipient_email, purpose, provider, provider_message_id, delivery_status, error_code, error_detail, idempotency_key, delivery_confirmed, created_at FROM email_delivery_records WHERE user_id = ? ORDER BY created_at DESC LIMIT ?')
+          .bind(userIdFilter, safeLimit)
+          .all().results as any[])
+      : (db
+          .prepare('SELECT id, user_id, username, recipient_email, purpose, provider, provider_message_id, delivery_status, error_code, error_detail, idempotency_key, delivery_confirmed, created_at FROM email_delivery_records ORDER BY created_at DESC LIMIT ?')
+          .bind(safeLimit)
+          .all().results as any[]);
+    return rows.map((row) => {
+      const masked = maskEmailAddress(row.recipient_email) || 'masked-recipient';
+      const safeDetail = row.error_detail ? redactSensitiveAuthText(row.error_detail) : null;
+      return {
+        id: row.id,
+        user_id: row.user_id,
+        username: row.username,
+        masked_email: masked,
+        recipient_masked: masked,
+        purpose: row.purpose,
+        provider: row.provider,
+        provider_message_id: row.provider_message_id || null,
+        delivery_status: row.delivery_status,
+        error_code: row.error_code || null,
+        error_detail: safeDetail,
+        error_message: safeDetail,
+        idempotency_key: row.idempotency_key || null,
+        delivery_confirmed: Boolean(row.delivery_confirmed),
+        created_at: row.created_at
+      };
+    });
   } catch {
     return [];
   }
 }
+
+export async function runSmtpConnectivityTest(params: {
+  userId: string;
+  username: string;
+  role: string;
+  appOrigin?: string;
+  transientGmailAccessToken?: string;
+}) {
+  const testedAt = new Date().toISOString();
+
+  // Per-user cooldown (10s) backed by SQLite so repeated test clicks cannot spam Gmail API
+  try {
+    const recent = db
+      .prepare(
+        "SELECT created_at FROM email_delivery_records WHERE user_id = ? AND idempotency_key LIKE 'smtp_connectivity_test_%' ORDER BY created_at DESC LIMIT 1"
+      )
+      .bind(params.userId)
+      .first<{ created_at: string }>();
+    if (recent?.created_at) {
+      const elapsed = Date.now() - Date.parse(recent.created_at);
+      if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < 10_000) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((10_000 - elapsed) / 1000));
+        return {
+          success: false,
+          status: 429,
+          retryAfterSeconds,
+          testedAt,
+          designatedRecipient: ADMIN_DESIGNATED_EMAIL,
+          apiVerification: {
+            executed: false,
+            provider: 'rate_limited',
+            httpStatus: 429,
+            statusLabel: 'FAILED' as const,
+            providerMessageId: null,
+            errorCode: 'CONNECTIVITY_TEST_COOLDOWN',
+            providerResponse: `Connectivity test cooldown active. Retry in ${retryAfterSeconds}s.`,
+            testedAt
+          },
+          mailboxDeliveryExpectation: {
+            verified: false as const,
+            state: 'NOT_DELIVERED' as const,
+            designatedRecipient: ADMIN_DESIGNATED_EMAIL,
+            note: 'Connectivity probe skipped due to active rate-limit cooldown.'
+          },
+          gmailSender: getGmailSenderStatus(params.appOrigin),
+          error: `Connectivity test cooldown active. Try again in ${retryAfterSeconds}s.`
+        };
+      }
+    }
+  } catch {
+    // non-fatal cooldown check
+  }
+
+  const sendRes = await sendServerEmail({
+    to: ADMIN_DESIGNATED_EMAIL,
+    subject: `[Zero-Trust Connectivity Probe] Gmail API Test — ${params.username}`,
+    textBody: [
+      'Serverless Security Verification Framework',
+      '==========================================',
+      'SMTP / GMAIL API CONNECTIVITY DIAGNOSTIC PROBE',
+      '',
+      `Triggered By: ${params.username} (${params.role})`,
+      `Designated Mailbox Target: ${ADMIN_DESIGNATED_EMAIL}`,
+      `Timestamp (UTC): ${testedAt}`,
+      '',
+      'This diagnostic probe verifies server-side provider acceptance only.',
+      'Confirm receipt in the designated inbox/spam folder separately.'
+    ].join('\r\n'),
+    purpose: 'ADMIN_RECOVERY_ALERT',
+    userId: params.userId,
+    username: params.username,
+    idempotencyKey: `smtp_connectivity_test_${params.userId}_${Date.now()}`,
+    transientGmailAccessToken: params.transientGmailAccessToken
+  });
+
+  const apiStatusLabel = sendRes.success
+    ? ('PROVIDER_ACCEPTED' as const)
+    : sendRes.provider === 'unconfigured' || sendRes.providerErrorCode === 'EMAIL_PROVIDER_NOT_CONFIGURED'
+    ? ('NOT_CONFIGURED' as const)
+    : ('FAILED' as const);
+
+  const gmailSender = getGmailSenderStatus(params.appOrigin);
+
+  return {
+    success: sendRes.success,
+    status: sendRes.status,
+    testedAt,
+    designatedRecipient: ADMIN_DESIGNATED_EMAIL,
+    ...(sendRes.retryAfterSeconds ? { retryAfterSeconds: sendRes.retryAfterSeconds } : {}),
+    apiVerification: {
+      executed: true,
+      provider: sendRes.provider,
+      httpStatus: sendRes.status,
+      statusLabel: apiStatusLabel,
+      providerMessageId: sendRes.providerMessageId || null,
+      errorCode: sendRes.providerErrorCode || null,
+      providerResponse: sendRes.success
+        ? `Provider (${sendRes.provider}) accepted diagnostic email (messageId=${sendRes.providerMessageId}).`
+        : sendRes.error || `Provider (${sendRes.provider}) returned HTTP ${sendRes.status}.`,
+      testedAt
+    },
+    mailboxDeliveryExpectation: {
+      verified: false as const,
+      state: sendRes.success
+        ? ('MANUAL_INBOX_CONFIRMATION_REQUIRED' as const)
+        : ('NOT_DELIVERED' as const),
+      designatedRecipient: ADMIN_DESIGNATED_EMAIL,
+      note: sendRes.success
+        ? `Provider API accepted the probe (${sendRes.provider}), which does NOT guarantee inbox placement. Manually inspect ${ADMIN_DESIGNATED_EMAIL} inbox/spam to confirm delivery.`
+        : `No email was accepted by the provider (${sendRes.error || 'unconfigured or failed'}); no inbox delivery to ${ADMIN_DESIGNATED_EMAIL} will occur.`
+    },
+    gmailSender,
+    ...(sendRes.success ? {} : { error: sendRes.error })
+  };
+}
+

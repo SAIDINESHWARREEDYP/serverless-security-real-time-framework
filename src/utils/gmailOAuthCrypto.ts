@@ -9,6 +9,152 @@ export const GMAIL_SEND_SCOPE = 'https://www.googleapis.com/auth/gmail.send';
 export const GMAIL_USERINFO_EMAIL_SCOPE = 'https://www.googleapis.com/auth/userinfo.email';
 export const GMAIL_OAUTH_SCOPES = [GMAIL_SEND_SCOPE, GMAIL_USERINFO_EMAIL_SCOPE] as const;
 export const GMAIL_CALLBACK_PATH = '/api/oauth/gmail/callback';
+export const GMAIL_OAUTH_BINDING_COOKIE = 'gmail_oauth_binding';
+
+const EMAIL_RFC_SYNTAX_REGEX =
+  /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+
+export function sanitizeEnvSecretValue(raw: string | undefined | null): string {
+  if (typeof raw !== 'string') return '';
+  let cleaned = raw.replace(/[\r\n\0\u200B-\u200D\uFEFF]/g, '').trim();
+  while (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) || (cleaned.startsWith("'") && cleaned.endsWith("'")))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
+export interface NormalizedEmailFromResult {
+  valid: boolean;
+  configured: boolean;
+  address: string;
+  domain: string;
+  displayName: string;
+  formattedFrom: string;
+  error?: string;
+}
+
+/**
+ * Safely parses and validates EMAIL_FROM across Express and Cloudflare Workers.
+ * Unwraps accidental balanced surrounding quotes (e.g. '"user@domain.com"'), strips zero-width characters,
+ * rejects copy-paste UI artifacts (e.g. trailing 'Copy' / control chars), and verifies strict RFC syntax.
+ */
+export function parseNormalizedEmailFromConfig(rawFrom: string | undefined | null): NormalizedEmailFromResult {
+  if (typeof rawFrom !== 'string' || !rawFrom.trim()) {
+    return {
+      valid: false,
+      configured: false,
+      address: '',
+      domain: '',
+      displayName: '',
+      formattedFrom: '',
+      error: 'EMAIL_FROM is not configured. Please provide a valid RFC-compliant email address.'
+    };
+  }
+
+  if (/[\r\n\0\x01-\x1F\x7F]/.test(rawFrom)) {
+    return {
+      valid: false,
+      configured: true,
+      address: '',
+      domain: '',
+      displayName: '',
+      formattedFrom: '',
+      error: 'EMAIL_FROM contains invalid control characters.'
+    };
+  }
+
+  let cleaned = rawFrom.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  while (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) || (cleaned.startsWith("'") && cleaned.endsWith("'")))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+
+  if (!cleaned) {
+    return {
+      valid: false,
+      configured: false,
+      address: '',
+      domain: '',
+      displayName: '',
+      formattedFrom: '',
+      error: 'EMAIL_FROM is empty. Please provide a valid RFC-compliant email address.'
+    };
+  }
+
+  let displayName = '';
+  let addrPart = cleaned;
+  const angleMatch = cleaned.match(/^(.*)<([^<>]+)>$/);
+  if (angleMatch) {
+    displayName = angleMatch[1].trim().replace(/^["']+|["']+$/g, '').replace(/[<>"]/g, '').trim();
+    addrPart = angleMatch[2].trim();
+  }
+
+  addrPart = sanitizeEnvSecretValue(addrPart);
+  if (!addrPart) {
+    return {
+      valid: false,
+      configured: true,
+      address: '',
+      domain: '',
+      displayName,
+      formattedFrom: '',
+      error: 'EMAIL_FROM address is invalid: Please provide a valid RFC-compliant email address.'
+    };
+  }
+
+  if (/\s/.test(addrPart) || /(?:copy|copied)$/i.test(addrPart) && !/\.(?:com|org|net|edu|gov|io|ai|dev|co|in|uk|us)$/i.test(addrPart)) {
+    return {
+      valid: false,
+      configured: true,
+      address: '',
+      domain: '',
+      displayName,
+      formattedFrom: '',
+      error: 'EMAIL_FROM address is invalid: Contains whitespace or accidental copy/paste text. Provide a valid RFC-compliant email address.'
+    };
+  }
+
+  if (addrPart.length > 254 || addrPart.includes('..') || !EMAIL_RFC_SYNTAX_REGEX.test(addrPart)) {
+    return {
+      valid: false,
+      configured: true,
+      address: '',
+      domain: '',
+      displayName,
+      formattedFrom: '',
+      error: 'EMAIL_FROM address is invalid: Please provide a valid RFC-compliant email address.'
+    };
+  }
+
+  const lowerAddress = addrPart.toLowerCase();
+  const [localPart, domain] = lowerAddress.split('@');
+  if (!localPart || localPart.length > 64 || !domain || domain.length > 253 || !domain.includes('.')) {
+    return {
+      valid: false,
+      configured: true,
+      address: '',
+      domain: '',
+      displayName,
+      formattedFrom: '',
+      error: 'EMAIL_FROM address is invalid: Please provide a valid RFC-compliant email address.'
+    };
+  }
+
+  const formattedFrom = displayName ? `${displayName} <${lowerAddress}>` : lowerAddress;
+  return {
+    valid: true,
+    configured: true,
+    address: lowerAddress,
+    domain,
+    displayName,
+    formattedFrom
+  };
+}
 
 export const RECOMMENDED_GMAIL_REDIRECT_URIS = [
   'https://ais-dev-2gbvx5rv6rvvsia4jitmad-712384669760.asia-east1.run.app/api/oauth/gmail/callback',
@@ -306,23 +452,127 @@ export function generateCryptoUrlToken(byteLength = 32): string {
   return bytesToBase64Url(bytes);
 }
 
+export interface GmailRedirectUriValidation {
+  provided: boolean;
+  valid: boolean;
+  uri: string;
+  envVarName?: 'GOOGLE_OAUTH_REDIRECT_URI' | 'GMAIL_REDIRECT_URI';
+  reason?: string;
+}
+
+export function redactSensitiveAuthText(input: unknown): string {
+  const raw = typeof input === 'string' ? input : input == null ? '' : String(input);
+  if (!raw) return '';
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED_TOKEN]')
+    .replace(/\bya29\.[A-Za-z0-9\-_]{8,}/g, '[REDACTED_OAUTH_TOKEN]')
+    .replace(/\b1\/\/[A-Za-z0-9\-_]{8,}/g, '[REDACTED_REFRESH_TOKEN]')
+    .replace(/\bre_[A-Za-z0-9_]{8,}/g, '[REDACTED_API_KEY]')
+    .replace(/\bGOCSPX-[A-Za-z0-9\-_]{6,}/g, '[REDACTED_CLIENT_SECRET]')
+    .replace(/\bAIza[0-9A-Za-z\-_]{20,}/g, '[REDACTED_API_KEY]')
+    .replace(/(client_secret|refresh_token|access_token|encryption_key)=([^&\s]+)/gi, '$1=[REDACTED]')
+    .replace(/\b\d{6}\b/g, '[REDACTED_OTP]');
+}
+
+export function validateConfiguredGmailRedirectUri(env: {
+  GOOGLE_OAUTH_REDIRECT_URI?: string;
+  GMAIL_REDIRECT_URI?: string;
+}): GmailRedirectUriValidation {
+  const entries: Array<{ name: 'GOOGLE_OAUTH_REDIRECT_URI' | 'GMAIL_REDIRECT_URI'; raw?: string }> = [
+    { name: 'GOOGLE_OAUTH_REDIRECT_URI', raw: env.GOOGLE_OAUTH_REDIRECT_URI },
+    { name: 'GMAIL_REDIRECT_URI', raw: env.GMAIL_REDIRECT_URI }
+  ];
+
+  for (const entry of entries) {
+    if (typeof entry.raw !== 'string') continue;
+    const trimmed = entry.raw.trim();
+    if (!trimmed) continue;
+
+    if (/[\r\n\0\x01-\x1F\x7F]/.test(entry.raw) || /\s/.test(trimmed)) {
+      return {
+        provided: true,
+        valid: false,
+        uri: '',
+        envVarName: entry.name,
+        reason: `${entry.name} contains invalid whitespace or control characters.`
+      };
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return {
+        provided: true,
+        valid: false,
+        uri: '',
+        envVarName: entry.name,
+        reason: `${entry.name} must be a valid HTTP/HTTPS callback URL ending in ${GMAIL_CALLBACK_PATH}.`
+      };
+    }
+
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return {
+        provided: true,
+        valid: false,
+        uri: '',
+        envVarName: entry.name,
+        reason: `${entry.name} must use https:// (or http:// for localhost).`
+      };
+    }
+
+    if (parsed.username || parsed.password) {
+      return {
+        provided: true,
+        valid: false,
+        uri: '',
+        envVarName: entry.name,
+        reason: `${entry.name} must not embed userinfo credentials.`
+      };
+    }
+
+    if (parsed.search || parsed.hash) {
+      return {
+        provided: true,
+        valid: false,
+        uri: '',
+        envVarName: entry.name,
+        reason: `${entry.name} must not include query parameters or hash fragments.`
+      };
+    }
+
+    if (parsed.pathname !== GMAIL_CALLBACK_PATH) {
+      return {
+        provided: true,
+        valid: false,
+        uri: '',
+        envVarName: entry.name,
+        reason: `${entry.name} path must match exact callback route ${GMAIL_CALLBACK_PATH} (received "${parsed.pathname}").`
+      };
+    }
+
+    return {
+      provided: true,
+      valid: true,
+      uri: `${parsed.origin}${GMAIL_CALLBACK_PATH}`,
+      envVarName: entry.name
+    };
+  }
+
+  return {
+    provided: false,
+    valid: false,
+    uri: '',
+    reason: `GOOGLE_OAUTH_REDIRECT_URI is not set (expected exact callback URL ending with ${GMAIL_CALLBACK_PATH}).`
+  };
+}
+
 export function getConfiguredGmailRedirectUri(env: {
   GOOGLE_OAUTH_REDIRECT_URI?: string;
   GMAIL_REDIRECT_URI?: string;
 }): string {
-  const candidates = [env.GOOGLE_OAUTH_REDIRECT_URI?.trim(), env.GMAIL_REDIRECT_URI?.trim()];
-  for (const raw of candidates) {
-    if (!raw) continue;
-    try {
-      const parsed = new URL(raw);
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        return raw;
-      }
-    } catch {
-      // Ignore malformed non-URL env values
-    }
-  }
-  return '';
+  const checked = validateConfiguredGmailRedirectUri(env);
+  return checked.valid ? checked.uri : '';
 }
 
 export function isValidGoogleOAuthClientId(clientId: string | undefined | null): boolean {
@@ -376,11 +626,133 @@ export function sanitizeTrustedAppOrigin(
   return null;
 }
 
+/**
+ * Normalizes a displayed or copied Gmail OAuth callback URL to exact `${origin}/api/oauth/gmail/callback`.
+ * Strips accidental trailing slashes, whitespace, zero-width chars, or UI button text ("Copy" / "Copied").
+ * Note: env var configuration still uses strict `validateConfiguredGmailRedirectUri` (which rejects corrupted env values).
+ */
+export function normalizeExactGmailRedirectUri(rawUri: string | undefined | null): string | null {
+  if (typeof rawUri !== 'string') return null;
+  let cleaned = rawUri
+    .replace(/[\r\n\t\0\u200B-\u200D\uFEFF]/g, '')
+    .trim();
+  if (!cleaned) return null;
+
+  // Strip accidental trailing "Copy" / "Copied" suffixes or trailing slashes (in either order)
+  cleaned = cleaned
+    .replace(/\/+$/, '')
+    .replace(/(?:\/|\s|%20)*(?:copied|copy)\s*$/i, '')
+    .replace(/\/+$/, '');
+
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return null;
+  }
+  if (!parsed.hostname || parsed.username || parsed.password) {
+    return null;
+  }
+
+  const normalizedPath = parsed.pathname
+    .replace(/\/+$/, '')
+    .replace(/(?:\/|\s|%20)*(?:copied|copy)\s*$/i, '')
+    .replace(/\/+$/, '');
+  if (normalizedPath.toLowerCase() !== GMAIL_CALLBACK_PATH) {
+    return null;
+  }
+
+  return `${parsed.origin}${GMAIL_CALLBACK_PATH}`;
+}
+
+/**
+ * Matches `/api/oauth/gmail/callback` and common copy-paste suffix variants
+ * (e.g., `/api/oauth/gmail/callback/`, `/api/oauth/gmail/callbackCopy`, `/api/oauth/gmail/callback%20Copy/`).
+ */
+export function isGmailCallbackPathWithOptionalSuffix(rawPathname: string | undefined | null): boolean {
+  if (typeof rawPathname !== 'string') return false;
+  let decoded = rawPathname;
+  try {
+    decoded = decodeURIComponent(rawPathname);
+  } catch {
+    decoded = rawPathname;
+  }
+  const stripped = decoded
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/(?:\/|\s)*(?:copied|copy)\s*$/i, '')
+    .replace(/\/+$/, '');
+  return stripped.toLowerCase() === GMAIL_CALLBACK_PATH;
+}
+
+/**
+ * Validates the final reconstructed callback URL format (`http(s)://<host>/api/oauth/gmail/callback`).
+ */
+export function validateFinalGmailCallbackUrl(candidateUrl: string | undefined | null): {
+  valid: boolean;
+  url: string;
+  reason?: string;
+} {
+  if (typeof candidateUrl !== 'string' || !candidateUrl.trim()) {
+    return { valid: false, url: '', reason: 'Callback URL is empty.' };
+  }
+  const normalized = normalizeExactGmailRedirectUri(candidateUrl);
+  if (!normalized) {
+    return {
+      valid: false,
+      url: '',
+      reason: `Callback URL must be a valid HTTP/HTTPS URL ending with exact path ${GMAIL_CALLBACK_PATH}.`
+    };
+  }
+  return { valid: true, url: normalized };
+}
+
+/**
+ * Strictly processes and sanitizes an incoming Google OAuth authorization `code` parameter.
+ * Trims surrounding whitespace/control chars and accidental trailing UI "Copy" suffix separated by whitespace.
+ */
+export function sanitizeOAuthAuthorizationCode(rawCode: unknown): {
+  valid: boolean;
+  code: string;
+  trimmed: boolean;
+  reason?: string;
+} {
+  if (typeof rawCode !== 'string') {
+    return { valid: false, code: '', trimmed: false, reason: 'Missing authorization code.' };
+  }
+  const withoutControls = rawCode.replace(/[\r\n\t\0\u200B-\u200D\uFEFF]/g, '');
+  const trimmedOnly = withoutControls.trim();
+  const strippedSuffix = trimmedOnly.replace(/\s+(?:copied|copy)$/i, '').trim();
+  const trimmed = strippedSuffix !== rawCode;
+
+  if (!strippedSuffix) {
+    return { valid: false, code: '', trimmed, reason: 'Authorization code is empty.' };
+  }
+  if (strippedSuffix.length > 2048 || /\s/.test(strippedSuffix)) {
+    return {
+      valid: false,
+      code: '',
+      trimmed,
+      reason: 'Authorization code contains invalid whitespace or exceeds safe length.'
+    };
+  }
+  return { valid: true, code: strippedSuffix, trimmed };
+}
+
 export function buildGmailCallbackUrl(appOrigin: string, configuredRedirectUri?: string): string {
-  const explicit = configuredRedirectUri?.trim();
+  const explicit = normalizeExactGmailRedirectUri(configuredRedirectUri);
   if (explicit) return explicit;
-  const cleanOrigin = (appOrigin || 'http://localhost:3000').replace(/\/+$/, '');
-  return `${cleanOrigin}${GMAIL_CALLBACK_PATH}`;
+  try {
+    const parsedOrigin = new URL((appOrigin || 'http://localhost:3000').trim()).origin;
+    return `${parsedOrigin}${GMAIL_CALLBACK_PATH}`;
+  } catch {
+    const cleanOrigin = (appOrigin || 'http://localhost:3000').replace(/\/+$/, '');
+    return `${cleanOrigin}${GMAIL_CALLBACK_PATH}`;
+  }
 }
 
 export function escapeHtmlText(raw: string): string {
@@ -474,3 +846,60 @@ export function renderGmailOAuthPopupHtml(params: {
 </body>
 </html>`;
 }
+
+export async function sha256HexWeb(input: string): Promise<string> {
+  const bytes = new TextEncoder().encode(input);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+export function constantTimeEqualWeb(a: string, b: string): boolean {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length === 0) {
+    return false;
+  }
+  const maxLen = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < maxLen; i++) {
+    const ca = i < a.length ? a.charCodeAt(i) : 0;
+    const cb = i < b.length ? b.charCodeAt(i) : 0;
+    diff |= ca ^ cb;
+  }
+  return diff === 0;
+}
+
+export function parseCookieHeader(cookieHeader: string | undefined | null, name: string): string | null {
+  if (!cookieHeader || typeof cookieHeader !== 'string' || !name) return null;
+  const pairs = cookieHeader.split(';');
+  for (const pair of pairs) {
+    const eqIdx = pair.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = pair.slice(0, eqIdx).trim();
+    if (key !== name) continue;
+    const rawVal = pair.slice(eqIdx + 1).trim();
+    if (!rawVal) return null;
+    try {
+      return decodeURIComponent(rawVal);
+    } catch {
+      return rawVal;
+    }
+  }
+  return null;
+}
+
+export function buildGmailOAuthBindingSetCookie(params: {
+  token: string;
+  isHttps: boolean;
+  maxAgeSeconds?: number;
+}): string {
+  const maxAge = typeof params.maxAgeSeconds === 'number' && params.maxAgeSeconds >= 0
+    ? Math.floor(params.maxAgeSeconds)
+    : 600;
+  return `${GMAIL_OAUTH_BINDING_COOKIE}=${encodeURIComponent(params.token)}; Path=/api/oauth/gmail; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${params.isHttps ? '; Secure' : ''}`;
+}
+
+export function buildGmailOAuthBindingClearCookie(isHttps: boolean): string {
+  return `${GMAIL_OAUTH_BINDING_COOKIE}=; Path=/api/oauth/gmail; HttpOnly; SameSite=Lax; Max-Age=0${isHttps ? '; Secure' : ''}`;
+}
+

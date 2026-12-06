@@ -8,7 +8,7 @@
 
 ## Abstract
 
-Serverless cloud computing introduces distinct operational vulnerabilities, including stateless identity fragmentation, out-of-order function invocations, and cloud metadata exploitation. While prior verification systems such as BAMBDA (Shin et al., IEEE Access 2025) evaluate runtime properties asynchronously through log-group analysis, modern serverless APIs require synchronous, in-line perimeter enforcement. This work presents an integrated real-time security verification framework engineered for Cloudflare Workers with Cloudflare D1 and Node.js Express with TypeScript. The gateway enforces a deterministic 15-step in-line pipeline before executing target handlers. Core security controls integrate PBKDF2-SHA512 credential hashing, strict HS256 JWT validation, stateful session revocation, role-based access control, rule-based workflow sequence validation, sliding-window burst detection, heuristic threat scanning across six serverless vectors, and tamper-evident SHA-256 hash-chained audit logging. To ensure laptop-only accessibility without mobile phone dependency, authentication pairs optional RFC 6238 TOTP with atomic, single-use SHA-256 recovery-code enrollment and verification. Evaluated across 55 automated tests in eight suites (44 baseline security/pipeline/migration tests, 6 recovery-concurrency/disk-D1/`ThreatHeatmap`/UI/SSE tests, and 5 pre-finalization full-ledger/heatmap/concurrency/SSE/Worker verification checkpoints), the framework enforces fail-closed containment and maintains audit integrity. Reproducible benchmarking (`npm run benchmark`) on Node.js Express + WAL SQLite measures 1.140–1.300 ms mean isolated pipeline overhead, 1.577–1.622 ms gateway header processing latency, and 7.088–7.589 ms end-to-end HTTP round-trip latency.
+Serverless cloud computing introduces distinct operational vulnerabilities, including stateless identity fragmentation, out-of-order function invocations, and cloud metadata exploitation. While prior verification systems such as BAMBDA (Shin et al., IEEE Access 2025) evaluate runtime properties asynchronously through log-group analysis, modern serverless APIs require synchronous, in-line perimeter enforcement. This work presents an integrated real-time security verification framework engineered for Cloudflare Workers with Cloudflare D1 and Node.js Express with TypeScript. The gateway enforces a deterministic 15-step in-line pipeline before executing target handlers. Core security controls integrate PBKDF2-SHA512 credential hashing, strict HS256 JWT validation, stateful session revocation, role-based access control, rule-based workflow sequence validation, sliding-window burst detection, heuristic threat scanning across six serverless vectors, and tamper-evident SHA-256 hash-chained audit logging. To ensure laptop-only accessibility without mobile phone dependency, authentication pairs optional RFC 6238 TOTP with atomic, single-use SHA-256 recovery-code enrollment and verification. Evaluated across **18 automated test suites (`npm test`, 100% pass rate)** spanning Express, local SQLite-backed Worker D1 emulation, React 19 UI components, and cross-platform deployment automation CLIs (with external OAuth/Gmail/Resend/Gemini/Wrangler calls mocked in isolated runs), the framework enforces fail-closed containment and preserves audit integrity. Reproducible benchmarking (`npm run benchmark`) on Node.js Express + isolated `/tmp` WAL SQLite measures `1.829 ms` mean (`1.600 ms` p50) isolated pipeline overhead, `1.868 ms` mean (`1.590 ms` p50) gateway header processing latency, and `6.110 ms` mean (`4.992 ms` p50) end-to-end HTTP ALLOW round-trip latency.
 
 ---
 
@@ -21,7 +21,7 @@ Serverless cloud computing introduces distinct operational vulnerabilities, incl
 6. Authorization Engine & Role-Based Access Control (RBAC)
 7. The 15-Step In-Line Invocation Verification Engine
 8. Threat Detection & Dynamic Risk Scoring Algorithm
-9. Markov Chain Sequence Anomaly Detection
+9. Deterministic Rule-Based Sequence Validation
 10. Tamper-Evident SHA-256 Cryptographic Audit Ledger
 11. Security Incident Management Lifecycle
 12. Real-Time Telemetry & Server-Sent Events (SSE) Engine
@@ -72,7 +72,7 @@ In 2025, IEEE Access published the foundational benchmark paper:
 - Deterministic sequence anomaly detection for multi-function business workflows.
 
 The framework developed in this capstone investigates an alternative edge gateway architecture that implements an in-line, Zero-Trust defense layer featuring:
-- A 15-step in-line pipeline achieving reproducible `npm run benchmark` means of **1.140–1.300 ms** isolated pipeline overhead (median `1.017–1.111 ms`), **1.577–1.622 ms** server-side HTTP gateway header processing (`X-Verification-Latency-MS`), and **7.088–7.589 ms** full HTTP client-to-server round-trip latency on Express + SQLite WAL.
+- A 15-step in-line pipeline achieving reproducible `npm run benchmark` measurements of **1.829 ms mean** (`1.600 ms` p50, `545.1 req/s`) isolated pipeline overhead, **1.868 ms mean** (`1.590 ms` p50) server-side HTTP gateway header processing (`X-Verification-Latency-MS`), and **6.110 ms mean** (`4.992 ms` p50) full HTTP client-to-server ALLOW round-trip latency on Express + isolated `/tmp` SQLite WAL (`5.044 ms` mean / `4.221 ms` p50 on SSRF `403` block).
 - Laptop-only **single-use SHA-256 recovery-code enrollment and verification** without mobile dependency, alongside optional RFC 6238 TOTP MFA [2].
 - Cryptographic HMAC-SHA256 JWT tokens [3] enforcing strict `iss`, `aud`, `iat`, `nbf`, and `exp` claims conforming to NIST SP 800-207 Zero Trust Architecture [4].
 - A chained SHA-256 audit ledger ($H_t = \text{SHA256}(R_t \parallel H_{t-1})$) [11] with real-time SSE push telemetry.
@@ -261,8 +261,8 @@ The framework maintains continuous visibility through an edge-compatible SSE pip
 
 ## 13. Database Schema & Data Integrity Design (Cloudflare D1)
 
-The system utilizes Cloudflare D1 (distributed SQLite) for persistent, ACID-compliant storage:
-- Tables: `users`, `roles`, `permissions`, `role_permissions`, `sessions`, `functions`, `policies`, `audit_logs`, `security_incidents`, `threat_rules`, `system_metrics`.
+The system utilizes Cloudflare D1 (distributed SQLite across migrations `0001`–`0011`) for persistent, ACID-compliant storage:
+- Core Tables: `users`, `sessions`, `active_sessions`, `functions`, `policies`, `function_rules`, `audit_events`, `security_audit_logs`, `audit_chain_anchor`, `audit_ledger_epochs`, `incidents`, `security_alerts`, `mfa_challenges`, `password_change_requests`, `username_change_requests`, `administrative_approval_records`, `email_association_requests`, `email_delivery_records`, `admin_email_config`, `admin_do_sessions`, `gmail_oauth_credentials`, and `gmail_oauth_states`.
 - **Query Hardening**: 100% of database interactions utilize parameterized prepared statements (`db.prepare(...).bind(...)`), completely eliminating SQL injection vulnerabilities.
 
 ---
@@ -303,27 +303,29 @@ To ensure policies do not disrupt legitimate production traffic, developers and 
 
 ### 17.1 Test Environment
 - **Node.js Backend**: Express API server backed by `node:sqlite` (`server/data/security_framework.sqlite`).
-- **Cloudflare Worker Verification**: `src/worker.ts` evaluated locally using an async D1 adapter over persistent disk `node:sqlite` across close/reopen restart (remote Cloudflare Workers/D1 deployment was not executed because `wrangler` CLI and Cloudflare API credentials are absent in this offline environment).
-- **Automated Verification**: 55 executable test cases across 8 TypeScript test suites (`npm test`: 44 baseline tests in `npm run test:core`, 6 concurrency/persistence/`ThreatHeatmap`/UI/SSE tests in `npm run test:realtime`, and 5 pre-finalization verification checkpoints in `npm run test:final`).
+- **Cloudflare Worker Verification**: `src/worker.ts` & `src/adminWorkerEntry.ts` evaluated locally using an async D1 adapter over persistent disk `node:sqlite` across close/reopen restart (remote Cloudflare Workers/D1 deployment remains **Pending** because `wrangler` CLI and Cloudflare API credentials are absent in this offline environment).
+- **Automated Verification**: **18 / 18 TypeScript test suites (`npm test`)** running strictly against isolated `/tmp/*.sqlite` and `:memory:` databases (verified via identical pre/after `sha256sum` on live SQLite). External Google OAuth, Gmail API, Resend API, Gemini SDK, and remote Wrangler CLI calls are **Mocked** in automated tests.
 
 ### 17.2 Measurement Metrics
 - Isolated 15-Step Verification Pipeline Latency ($W = 25$ warmup, $N = 200$ invocations via `performance.now()`).
-- Live Express HTTP Verification Latency ($W = 5$ warmup, $N = 50$ requests recording both `X-Verification-Latency-MS` and full HTTP round-trip).
-- Fail-Closed Integrity & Tamper-Evident Hash Chaining.
+- Live Express HTTP Verification Latency ($W = 5$ warmup, $N = 50$ ALLOW + $N = 50$ SSRF `403` BLOCK requests recording both `X-Verification-Latency-MS` and full HTTP round-trip).
+- Fail-Closed Integrity, Destructive Reset Protection, & Tamper-Evident Hash Chaining.
 
 ---
 
 ## 18. Latency & Overhead Performance Analysis
 
-Direct measurements executed via `npm run benchmark` (`scripts/benchmark.ts`) on Node.js Express + isolated `/tmp` `node:sqlite` WAL across two consecutive runs produced the following reproducible latency results:
+Direct measurements executed via `npm run benchmark` (`scripts/benchmark.ts`, `2026-12-05T06:34:45.790Z`) on Node.js `v22.23.5` + isolated `/tmp` `node:sqlite` WAL (335 sealed audit records, 0% error rate) produced the following metrics (full percentile table in [`PERFORMANCE_EVALUATION.md`](./PERFORMANCE_EVALUATION.md)):
 
-| Measurement Scope | Sample Count ($N$) | Run 1 Mean / p50 / p95 | Run 2 Mean / p50 / p95 | Throughput |
-|---|---|---|---|---|
-| **Isolated 15-Step Pipeline** (`execute15StepPipeline`) | 200 | **1.140 / 1.111 / 1.442 ms** | **1.300 / 1.017 / 3.244 ms** | **766–873 req/s** |
-| **Live Express HTTP Gateway** (`X-Verification-Latency-MS`) | 50 | **1.577 / 1.247 / 1.755 ms** | **1.622 / 1.297 / 3.467 ms** | **126–135 req/s** |
-| **Live HTTP End-to-End Round-Trip** (`Client -> Express -> Client`) | 50 | **7.088 / 6.197 / 13.951 ms** | **7.589 / 6.494 / 12.915 ms** | **126–135 req/s** |
+| Measurement Scope | Warmup / Samples | Min (ms) | Mean (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Throughput |
+|---|---|---|---|---|---|---|---|
+| **Isolated 15-Step Pipeline** (`execute15StepPipeline`) | 25 / 200 | **1.269** | **1.829** | **1.600** | **2.666** | **5.450** | **545.1 req/s** |
+| **Live HTTP Gateway ALLOW** (`X-Verification-Latency-MS`) | 5 / 50 | **1.239** | **1.868** | **1.590** | **3.137** | **4.227** | **157.0 req/s** |
+| **Live HTTP End-to-End ALLOW** (`Client -> Express -> Client`) | 5 / 50 | **3.729** | **6.110** | **4.992** | **8.939** | **16.266** | **157.0 req/s** |
+| **Live HTTP Gateway SSRF BLOCK** (`403` Header) | 5 / 50 | **1.186** | **1.792** | **1.339** | **3.732** | **5.053** | **191.8 req/s** |
+| **Live HTTP End-to-End SSRF BLOCK** (`Client -> Express -> 403`) | 5 / 50 | **3.696** | **5.044** | **4.221** | **8.606** | **13.394** | **191.8 req/s** |
 
-**Key Finding**: In-line 15-step gateway inspection adds ~1.14–1.30 ms isolated pipeline overhead and ~1.58–1.62 ms server-side HTTP gateway overhead (`~7.09–7.59 ms` full HTTP client round-trip including JWT verification, SQLite WAL audit hash chaining, and SSE emission) prior to target function execution.
+**Key Finding**: In-line 15-step gateway inspection adds `1.600 ms` median (`1.829 ms` mean) isolated pipeline overhead and `1.590 ms` median (`1.868 ms` mean) server-side HTTP gateway overhead (`4.992 ms` median / `6.110 ms` mean full HTTP client round-trip including JWT verification, SQLite WAL audit hash chaining, and SSE emission) prior to target function execution.
 
 ---
 
@@ -335,11 +337,11 @@ The automated verification test suites (`test/verification-pipeline.test.ts` and
 
 ## 20. Security Hardening & Penetration Testing Results
 
-The hardened test suites (`npm test`, 55 / 55 cases across 8 suites) verify that:
+The hardened test suites (`npm test`, **18 / 18 suites**) verify that:
 1. All SQLite and Worker D1 queries use parameterized prepared statements (`db.prepare(...).bind(...)`).
-2. Modified JWT signatures, `alg: none` tokens, or missing `iss`/`aud`/`iat`/`nbf` claims are immediately rejected.
-3. Mutating an audit record breaks the SHA-256 chain validation.
-4. Pipeline faults trigger fail-closed containment (`100%` Risk, HTTP `403`), and missing D1 bindings in `src/worker.ts` fail closed with HTTP `503`.
+2. Modified JWT signatures, `alg: none` tokens, missing `iss`/`aud`/`iat`/`nbf` claims, or suspended user tokens (`403 ACCOUNT_NOT_APPROVED`) are immediately rejected.
+3. Mutating an audit record breaks the SHA-256 chain validation while portable read-only diagnostics (`src/utils/securityAudit.ts` — `analyzeLegacyAuditIntegrity` and `auditTestSessionSecurity`, plus `server/utils/auditSessionDiagnostics.ts`) inspect the 28 pre-chain `NULL` legacy rows prospectively and categorize `active_sessions` without altering historical evidence.
+4. Pipeline faults trigger fail-closed containment (`100%` Risk, HTTP `403`), missing D1 bindings fail closed (`503`), destructive reset/clear routes require Admin confirmation and fail closed in production (`403`), `GET /api/v1/users/:id` blocks IDOR reads (`403`), `POST /api/v1/security/alerts/:id/ack` enforces SecOps RBAC (`403`), `PATCH` / `reject` status transitions immediately revoke sessions, and unrecognized `/api/*` routes return JSON `404 API_ROUTE_NOT_FOUND` without spurious `401` audit pollution or HTML fallbacks.
 5. Concurrent (`Promise.all`) reuse of the same single-use recovery code permits strictly one verification and rejects the duplicate race request.
 
 ---
@@ -349,18 +351,20 @@ The hardened test suites (`npm test`, 55 / 55 cases across 8 suites) verify that
 | Security Feature | IEEE Access *BAMBDA* (2025) [1] | Our Framework |
 |---|---|---|
 | Verification Model | Asynchronous log-group / Lambda layer instrumentation | **Synchronous 15-Step In-Line Edge/Express Gateway** |
-| Measured Overhead | 8.12% warm-start execution overhead (published) | **1.140–1.300 ms pipeline / 1.577–1.622 ms gateway HTTP (`7.088–7.589 ms` RTT)** |
+| Measured Overhead | 8.12% warm-start execution overhead (published) | **1.600 ms p50 pipeline / 1.590 ms p50 gateway HTTP (`4.992 ms` p50 RTT)** |
 | Audit Integrity | CloudWatch log assertions | **SHA-256 Hash-Chained Audit Ledger** [11] |
 | Workflow Sequencing | Temporal property logic on logs | **Deterministic `function_rules` Lookup Table** |
 | Multi-Factor Auth | External to verification layer | **Laptop-Only Recovery Codes + Optional RFC 6238 TOTP** [2] |
 | Real-Time Telemetry | Post-execution log polling | **In-Process SSE Push (`text/event-stream`)** |
+
+> **Comparability Note:** Because the *BAMBDA* base paper's AWS Lambda runtime environment, instrumented workloads, and CloudWatch dataset are external and not reproducible here, **a direct empirical performance comparison against *BAMBDA* is not established**.
 
 ---
 
 ## 22. Limitations & Boundary Constraints
 
 - **Local Development Emulation**: Local tests use `node:sqlite` emulating Cloudflare D1's SQL dialect. Remote Cloudflare D1 deployment requires Cloudflare credentials and network access.
-- **Payload Inspection Heuristics**: In-line payload scanning uses optimized regex/heuristic pattern matching rather than deep neural network NLP to honor the sub-1.5ms latency budget.
+- **Payload Inspection Heuristics**: In-line payload scanning uses optimized deterministic regex/pattern matching rather than deep neural network NLP to keep gateway verification within low-millisecond latencies (`1.600 ms p50` isolated pipeline).
 - **Workflow Sequence Scale**: Deterministic transition lookup tables (`function_rules`) operate with $O(1)$ indexed efficiency; scaling to more than 10,000 distinct transitions requires catalog partitioning.
 
 ---
@@ -375,9 +379,9 @@ The hardened test suites (`npm test`, 55 / 55 cases across 8 suites) verify that
 
 ## 24. Conclusion & Academic Summary
 
-This capstone project demonstrates the design, implementation, and validation of an Integrated Real-Time Security Verification Framework for Serverless Cloud Applications. Differentiated from the post-invocation log analysis approach of the IEEE Access 2025 *BAMBDA* paper [1], this framework enforces synchronous zero-trust checks—combining laptop-accessible single-use SHA-256 recovery-code MFA and optional RFC 6238 TOTP, granular RBAC, in-line payload inspection, rule-based sequence validation, and tamper-evident audit chaining—with reproducible `npm run benchmark` latencies of **1.140–1.300 ms** (isolated pipeline), **1.577–1.622 ms** (gateway header processing), and **7.088–7.589 ms** (live HTTP round-trip).
+This capstone project demonstrates the design, implementation, and validation of an Integrated Real-Time Security Verification Framework for Serverless Cloud Applications. Differentiated from the post-invocation log analysis approach of the IEEE Access 2025 *BAMBDA* paper [1], this framework enforces synchronous zero-trust checks—combining laptop-accessible single-use SHA-256 recovery-code MFA and optional RFC 6238 TOTP, granular RBAC, in-line payload inspection, rule-based sequence validation, and tamper-evident audit chaining—with reproducible `npm run benchmark` latencies of **1.600 ms p50 / 1.829 ms mean** (isolated pipeline), **1.590 ms p50 / 1.868 ms mean** (gateway header processing), and **4.992 ms p50 / 6.110 ms mean** (live HTTP ALLOW round-trip).
 
-The hardened codebase passes **55 out of 55** automated test cases across eight suites (`npm test`: 44 core baseline tests + 6 recovery-concurrency, disk-persisted D1 adapter, `ThreatHeatmap`, UI, and real-time SSE tests + 5 pre-finalization full-ledger/heatmap/concurrency/SSE/Worker verification tests), establishing a defensible capstone submission with local SQLite/D1 adapter verification (remote Cloudflare D1 deployment remaining unexecuted offline).
+The hardened codebase passes **18 out of 18** automated test suites (`npm test`) without mutating live persistent SQLite records, establishing a defensible capstone submission with local SQLite/D1 adapter verification (remote Cloudflare D1 deployment and live Google Cloud OAuth consent remaining pending offline).
 
 ---
 

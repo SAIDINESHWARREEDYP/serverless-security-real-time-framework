@@ -40,7 +40,9 @@ import {
   Gauge,
   Cpu,
   Grid,
-  Calendar
+  Calendar,
+  Mail,
+  RefreshCw
 } from 'lucide-react';
 import {
   User,
@@ -53,6 +55,8 @@ import { useTheme } from '../context/ThemeContext.tsx';
 import { formatReconnectCountdownLabel } from '../hooks/useRealtimeMonitor.ts';
 import { ThreatHeatmap } from './ThreatHeatmap.tsx';
 import { UserRiskDistributionD3Chart } from './UserRiskDistributionD3Chart.tsx';
+import { getAuthRequestHeaders } from '../utils/authTokenStore.ts';
+import { parseApiJsonSafe } from '../utils/safeApiJson.ts';
 
 interface SystemHealthDashboardProps {
   users: User[];
@@ -179,6 +183,137 @@ export const SystemHealthDashboard: React.FC<SystemHealthDashboardProps> = ({
       clearInterval(interval);
     };
   }, [logs.length]);
+
+  // Live Gmail Integration OAuth Status (server-authoritative CONNECTED vs DISCONNECTED)
+  const [gmailStatus, setGmailStatus] = useState<{
+    loading: boolean;
+    connected: boolean;
+    connectionState: string;
+    senderAddress: string | null;
+    clientConfigured: boolean;
+    encryptionKeyConfigured: boolean;
+    lastDeliveryStatus: string | null;
+    lastMessageId: string | null;
+    lastError: string | null;
+    checkedAt: string | null;
+    error: string | null;
+  }>({
+    loading: true,
+    connected: false,
+    connectionState: 'CHECKING',
+    senderAddress: null,
+    clientConfigured: false,
+    encryptionKeyConfigured: false,
+    lastDeliveryStatus: null,
+    lastMessageId: null,
+    lastError: null,
+    checkedAt: null,
+    error: null
+  });
+
+  const fetchGmailIntegrationStatus = React.useCallback(async () => {
+    setGmailStatus((prev) => ({ ...prev, loading: true, error: null }));
+    try {
+      const providerRes = await fetch('/api/auth/email/provider-status', {
+        headers: { Accept: 'application/json' }
+      });
+      const providerParsed = await parseApiJsonSafe(providerRes);
+      const providerData = providerParsed.data;
+      const providerStatusObj = providerData?.providerStatus || providerData || null;
+      let gmailInfo: any =
+        providerStatusObj?.gmailSender ||
+        providerData?.gmailSender ||
+        providerData?.gmailOAuth ||
+        null;
+
+      let adminFallbackError: string | null = null;
+      const isAdminCaller = ['Admin', 'Super Administrator', 'Security Administrator'].includes(String(userRole || ''));
+      if (isAdminCaller) {
+        const adminRes = await fetch('/api/system/email-config/gmail/status', {
+          headers: getAuthRequestHeaders({ Accept: 'application/json' })
+        }).catch(() => null);
+        if (adminRes) {
+          const adminParsed = await parseApiJsonSafe(adminRes);
+          if (adminParsed.isHtmlFallback) {
+            adminFallbackError = adminParsed.error || 'Admin Gmail status endpoint returned HTML instead of JSON.';
+          } else if (adminParsed.ok && adminParsed.data) {
+            const adminData = adminParsed.data;
+            const adminGmail =
+              adminData?.gmailSender ||
+              adminData?.providerStatus?.gmailSender ||
+              (typeof adminData.connected === 'boolean' ? adminData : null);
+            if (adminGmail) {
+              gmailInfo = { ...(gmailInfo || {}), ...adminGmail };
+            }
+          }
+        }
+      }
+
+      if (!providerParsed.ok || providerParsed.isHtmlFallback || !gmailInfo || adminFallbackError) {
+        setGmailStatus({
+          loading: false,
+          connected: false,
+          connectionState: 'DISCONNECTED',
+          senderAddress: null,
+          clientConfigured: false,
+          encryptionKeyConfigured: false,
+          lastDeliveryStatus: null,
+          lastMessageId: null,
+          lastError: null,
+          checkedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+          error:
+            adminFallbackError ||
+            providerParsed.error ||
+            providerData?.error ||
+            `Status check failed (HTTP ${providerRes.status})`
+        });
+        return;
+      }
+
+      const connectionState = String(gmailInfo.connectionState || 'DISCONNECTED');
+      const isActuallyConnected = gmailInfo.connected === true && connectionState === 'CONNECTED';
+
+      setGmailStatus({
+        loading: false,
+        connected: isActuallyConnected,
+        connectionState,
+        senderAddress:
+          gmailInfo.connectedEmail ||
+          gmailInfo.senderAddress ||
+          gmailInfo.fromAddress ||
+          gmailInfo.designatedSender ||
+          providerStatusObj?.senderAddress ||
+          null,
+        clientConfigured: Boolean(gmailInfo.clientConfigured),
+        encryptionKeyConfigured: Boolean(gmailInfo.encryptionKeyConfigured),
+        lastDeliveryStatus: gmailInfo.lastDeliveryLabel || gmailInfo.lastDeliveryState || gmailInfo.lastDeliveryStatus || null,
+        lastMessageId: gmailInfo.lastMessageId || null,
+        lastError: gmailInfo.lastError || null,
+        checkedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+        error: null
+      });
+    } catch (err: any) {
+      setGmailStatus({
+        loading: false,
+        connected: false,
+        connectionState: 'DISCONNECTED',
+        senderAddress: null,
+        clientConfigured: false,
+        encryptionKeyConfigured: false,
+        lastDeliveryStatus: null,
+        lastMessageId: null,
+        lastError: null,
+        checkedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+        error: err?.message || 'Unable to fetch Gmail OAuth status from server'
+      });
+    }
+  }, [userRole]);
+
+  useEffect(() => {
+    fetchGmailIntegrationStatus();
+    const timer = setInterval(fetchGmailIntegrationStatus, 15000);
+    return () => clearInterval(timer);
+  }, [fetchGmailIntegrationStatus]);
 
   const maxThreshold = policyConfig?.maxRiskThreshold ?? 75;
 
@@ -974,6 +1109,85 @@ export const SystemHealthDashboard: React.FC<SystemHealthDashboardProps> = ({
               {d1Health.lastPing}
             </span>
           </div>
+        </div>
+      </div>
+
+      {/* Gmail Integration Monitor Card (Server OAuth State: CONNECTED vs DISCONNECTED) */}
+      <div
+        data-testid="gmail-integration-monitor-card"
+        className={`mb-5 p-3.5 sm:p-4 rounded-2xl border flex flex-col md:flex-row md:items-center md:justify-between gap-3 shadow-sm transition-all ${
+          gmailStatus.connected
+            ? isLight
+              ? 'bg-emerald-50/70 border-emerald-200'
+              : 'bg-emerald-950/20 border-emerald-500/30'
+            : isLight
+            ? 'bg-slate-50 border-slate-200'
+            : 'bg-slate-900/70 border-slate-800'
+        }`}
+      >
+        <div className="flex items-start gap-3 min-w-0">
+          <div
+            className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 border ${
+              gmailStatus.connected
+                ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
+                : isLight
+                ? 'bg-amber-50 border-amber-200 text-amber-700'
+                : 'bg-amber-500/15 border-amber-500/30 text-amber-400'
+            }`}
+          >
+            <Mail className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className={`text-xs font-bold tracking-tight ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                Gmail Integration
+              </span>
+              <span className="text-slate-400 text-xs" aria-hidden="true">·</span>
+              <span
+                data-testid="gmail-integration-connection-badge"
+                className={`text-xs font-bold font-mono ${
+                  gmailStatus.connected
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : 'text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {gmailStatus.connected ? 'CONNECTED' : 'DISCONNECTED'}
+              </span>
+              <span className="text-slate-400 text-xs" aria-hidden="true">·</span>
+              <span className="text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                State: {gmailStatus.connectionState}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+              Sender: <strong>{gmailStatus.senderAddress || 'Not bound'}</strong> · Client Config:{' '}
+              {gmailStatus.clientConfigured ? 'Yes' : 'No'} · Encryption Key:{' '}
+              {gmailStatus.encryptionKeyConfigured ? 'Yes' : 'No'}
+              {gmailStatus.lastMessageId ? ` · Last Msg: ${gmailStatus.lastMessageId}` : ''}
+              {gmailStatus.lastError || gmailStatus.error ? ` · ${gmailStatus.lastError || gmailStatus.error}` : ''}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-3 shrink-0 text-[11px] font-mono">
+          {gmailStatus.checkedAt && (
+            <span className="text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+              Checked {gmailStatus.checkedAt}
+            </span>
+          )}
+          <button
+            type="button"
+            data-testid="btn-refresh-gmail-status"
+            onClick={fetchGmailIntegrationStatus}
+            disabled={gmailStatus.loading}
+            className={`px-3 py-1.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-60 ${
+              isLight
+                ? 'bg-white hover:bg-slate-100 border-slate-300 text-slate-800'
+                : 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-slate-200'
+            }`}
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${gmailStatus.loading ? 'animate-spin' : ''}`} />
+            <span>Check OAuth</span>
+          </button>
         </div>
       </div>
 

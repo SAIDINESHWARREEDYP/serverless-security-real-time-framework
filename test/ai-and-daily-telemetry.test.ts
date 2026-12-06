@@ -570,7 +570,13 @@ async function runTests() {
     assert.strictEqual(byDate.get('2026-11-24')?.activeSessions, 1);
     assert.strictEqual(byDate.get('2026-11-25')?.activeSessions, 1, '2026-11-25 reflects sess_day0_a (tok_span_1 expired 2026-11-24)');
 
-    const overviewRes = await originalFetch(`${baseUrl}/api/system/overview`);
+    db.prepare(
+      `INSERT OR REPLACE INTO active_sessions (id, token, username, role, created_at, expires_at, revoked)
+       VALUES (?, ?, ?, ?, ?, ?, 0)`
+    ).bind('sess_admin_overview', adminToken, adminUser.username, 'Admin', new Date().toISOString(), new Date(Date.now() + 3600000).toISOString()).run();
+    const overviewRes = await originalFetch(`${baseUrl}/api/system/overview`, {
+      headers: { Authorization: `Bearer ${adminToken}` }
+    });
     assert.strictEqual(overviewRes.status, 200);
     const overviewJson: any = await overviewRes.json();
     assert.ok(Array.isArray(overviewJson.dailyActivitySeries) && overviewJson.dailyActivitySeries.length === 7, 'Overview API must expose 7-day dailyActivitySeries');
@@ -597,13 +603,45 @@ async function runTests() {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(todayIso, todayIso, 'threat_actor', '/api/updateSystemPolicy', 98, 'BLOCKED', 'Edge block', 1.4, 'INVOCATION', '0'.repeat(64), 'd'.repeat(64)).run();
 
+      const b64u = (v: unknown) =>
+        Buffer.from(JSON.stringify(v)).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+      const nowSec = Math.floor(Date.now() / 1000);
+      const wHeader = b64u({ alg: 'HS256', typ: 'JWT' });
+      const wPayload = b64u({
+        sub: wAdmin.id,
+        username: wAdmin.username,
+        role: 'Admin',
+        jti: 'w_jti_1',
+        iss: 'https://auth.serverless-security.local',
+        aud: 'serverless-security-framework',
+        iat: nowSec,
+        nbf: nowSec - 5,
+        exp: nowSec + 3600
+      });
+      const wSig = crypto
+        .createHmac('sha256', workerEnvBase.JWT_SECRET)
+        .update(`${wHeader}.${wPayload}`)
+        .digest('base64')
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=+$/g, '');
+      const wOverviewJwt = `${wHeader}.${wPayload}.${wSig}`;
+
       // Create active session in Worker DB for today
       workerDb.prepare(
         `INSERT INTO active_sessions (id, token, username, role, created_at, expires_at, revoked)
          VALUES (?, ?, ?, ?, ?, ?, 0)`
-      ).bind('w_sess_1', 'w_tok_1', wAdmin.username, 'Admin', todayIso, new Date(Date.now() + 86400000).toISOString()).run();
+      ).bind('w_sess_1', wOverviewJwt, wAdmin.username, 'Admin', todayIso, new Date(Date.now() + 86400000).toISOString()).run();
 
-      const wOverview: any = await (await worker.fetch(new Request('http://localhost/api/system/overview'), workerEnvBase, ctx)).json();
+      const wOverviewRes = await worker.fetch(
+        new Request('http://localhost/api/system/overview', {
+          headers: { Authorization: `Bearer ${wOverviewJwt}` }
+        }),
+        workerEnvBase,
+        ctx
+      );
+      assert.strictEqual(wOverviewRes.status, 200);
+      const wOverview: any = await wOverviewRes.json();
       assert.strictEqual(wOverview.dailyActivitySeries.length, 7);
       const wToday = wOverview.dailyActivitySeries.find((p: any) => p.date === todayKey);
       assert.ok(wToday, 'Worker dailyActivitySeries must contain today UTC bucket');

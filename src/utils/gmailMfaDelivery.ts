@@ -14,15 +14,61 @@ export const ADMIN_DESIGNATED_EMAIL = 'saidineshreddyp255@gmail.com';
 /** @deprecated Kept strictly for legacy symbol compatibility; NEVER use as ordinary user destination */
 export const DEFAULT_RECOVERY_GMAIL = ADMIN_DESIGNATED_EMAIL;
 
+export function sanitizeFirebaseConfigValue(raw: string | undefined | null): string {
+  if (typeof raw !== 'string') return '';
+  let cleaned = raw.replace(/[\r\n\0\u200B-\u200D\uFEFF]/g, '').trim();
+  while (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) || (cleaned.startsWith("'") && cleaned.endsWith("'")))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
+export function isPlaceholderFirebaseValue(raw: string | undefined | null): boolean {
+  const cleaned = sanitizeFirebaseConfigValue(raw);
+  if (!cleaned) return true;
+  const lower = cleaned.toLowerCase();
+  return (
+    lower.includes('set_via_') ||
+    lower.includes('your_firebase') ||
+    lower.includes('your_google') ||
+    lower.includes('your_api_key') ||
+    lower.includes('your_oauth') ||
+    lower.includes('placeholder') ||
+    lower.includes('replace_with') ||
+    lower === 'changeme' ||
+    lower === 'undefined' ||
+    lower === 'null' ||
+    /^<[^>]+>$/.test(cleaned)
+  );
+}
+
+export function isValidFirebaseWebApiKey(apiKey: string | undefined | null): boolean {
+  const cleaned = sanitizeFirebaseConfigValue(apiKey);
+  if (!cleaned || isPlaceholderFirebaseValue(cleaned)) return false;
+  if (/\s/.test(cleaned)) return false;
+  return /^AIza[0-9A-Za-z_-]{20,}$/.test(cleaned);
+}
+
+export function isValidBrowserGoogleOAuthClientId(clientId: string | undefined | null): boolean {
+  const cleaned = sanitizeFirebaseConfigValue(clientId);
+  if (!cleaned || isPlaceholderFirebaseValue(cleaned)) return false;
+  if (/\s/.test(cleaned)) return false;
+  return cleaned.length >= 28 && cleaned.endsWith('.apps.googleusercontent.com');
+}
+
 function readPublicEnv(viteReader: () => string | undefined, nodeEnvKey: string): string {
   try {
-    const val = viteReader();
-    if (typeof val === 'string' && val.trim()) return val.trim();
+    const val = sanitizeFirebaseConfigValue(viteReader());
+    if (val) return isPlaceholderFirebaseValue(val) ? '' : val;
   } catch {
     // import.meta.env is undefined in pure Node tsx test runtime
   }
   if (typeof process !== 'undefined' && process.env && typeof process.env[nodeEnvKey] === 'string') {
-    return process.env[nodeEnvKey]!.trim();
+    const val = sanitizeFirebaseConfigValue(process.env[nodeEnvKey]);
+    return val && !isPlaceholderFirebaseValue(val) ? val : '';
   }
   return '';
 }
@@ -39,6 +85,45 @@ export function getFirebaseClientConfigFromEnv() {
   };
 }
 
+export function getFirebaseClientConfigValidation() {
+  const rawApiKey = (() => {
+    try {
+      const v = sanitizeFirebaseConfigValue(import.meta.env?.VITE_FIREBASE_API_KEY);
+      if (v) return v;
+    } catch {
+      // ignore
+    }
+    return typeof process !== 'undefined' && process.env ? sanitizeFirebaseConfigValue(process.env.VITE_FIREBASE_API_KEY) : '';
+  })();
+
+  const cfg = getFirebaseClientConfigFromEnv();
+  const firebaseApiKeyValid = isValidFirebaseWebApiKey(rawApiKey);
+  const firebaseConfigured = Boolean(
+    firebaseApiKeyValid && cfg.authDomain && cfg.projectId && cfg.appId
+  );
+  const directOAuthConfigured = isValidBrowserGoogleOAuthClientId(cfg.oAuthClientId);
+
+  let errorCode: string | null = null;
+  let reason: string | null = null;
+  if (rawApiKey && !firebaseApiKeyValid) {
+    errorCode = 'FIREBASE_API_KEY_INVALID';
+    reason =
+      'VITE_FIREBASE_API_KEY is malformed or contains a placeholder value (expected a real Firebase Web API key starting with AIza...).';
+  } else if (!firebaseConfigured && !directOAuthConfigured) {
+    errorCode = 'FIREBASE_AND_GSI_NOT_CONFIGURED';
+    reason =
+      'Browser Firebase Sign-In (VITE_FIREBASE_API_KEY) and direct Google OAuth (VITE_GOOGLE_OAUTH_CLIENT_ID) are not configured. Prefer server-side Gmail OAuth Sender (GMAIL_CLIENT_ID + GMAIL_CLIENT_SECRET) in the Admin Console.';
+  }
+
+  return {
+    firebaseConfigured,
+    firebaseApiKeyValid,
+    directOAuthConfigured,
+    errorCode,
+    reason
+  };
+}
+
 export function getGoogleOAuthProjectLabel(): string {
   return getFirebaseClientConfigFromEnv().projectId || 'configured Google Cloud OAuth project';
 }
@@ -52,6 +137,8 @@ export class GmailAuthExpiredError extends Error {
 
 export interface ParsedGoogleOAuthError {
   isAccessDenied: boolean;
+  isInvalidFirebaseApiKey?: boolean;
+  errorCode?: string;
   message: string;
   guidance?: string;
 }
@@ -60,6 +147,24 @@ export function parseGoogleOAuthError(err: any): ParsedGoogleOAuthError {
   const rawCode = String(err?.code || err?.error || '').toLowerCase();
   const rawMessage = String(err?.message || err?.error_description || '');
   const lower = `${rawCode} ${rawMessage}`.toLowerCase();
+
+  const isInvalidFirebaseApiKey =
+    lower.includes('auth/api-key-not-valid') ||
+    lower.includes('api-key-not-valid') ||
+    lower.includes('auth/invalid-api-key') ||
+    lower.includes('api key not valid');
+
+  if (isInvalidFirebaseApiKey) {
+    return {
+      isAccessDenied: false,
+      isInvalidFirebaseApiKey: true,
+      errorCode: 'FIREBASE_API_KEY_INVALID',
+      message:
+        'Firebase Web API Key is invalid or missing (auth/api-key-not-valid). VITE_FIREBASE_API_KEY must be a valid Firebase Web API key (AIza...), not an OAuth Client ID or placeholder.',
+      guidance:
+        'Separation of credentials: Browser Firebase Sign-In uses VITE_FIREBASE_API_KEY (or direct GSI uses VITE_GOOGLE_OAUTH_CLIENT_ID ending in .apps.googleusercontent.com), whereas Server-Side Gmail OAuth Sender uses backend GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, GMAIL_TOKEN_ENCRYPTION_KEY, EMAIL_FROM, and GOOGLE_OAUTH_REDIRECT_URI.'
+    };
+  }
 
   const isAccessDenied =
     lower.includes('access_denied') ||
@@ -72,6 +177,7 @@ export function parseGoogleOAuthError(err: any): ParsedGoogleOAuthError {
     const projectLabel = getGoogleOAuthProjectLabel();
     return {
       isAccessDenied: true,
+      errorCode: 'GOOGLE_OAUTH_ACCESS_DENIED',
       message:
         `Google OAuth Error 403 (access_denied): OAuth client in "${projectLabel}" is in Google Testing Mode and only developer-approved test accounts can sign in.`,
       guidance:
@@ -108,11 +214,11 @@ function notifyListeners() {
   });
 }
 
-function getFirebaseAuthSafe(): Auth | null {
+export function getFirebaseAuthSafe(): Auth | null {
   if (typeof window === 'undefined') return null;
   try {
     const cfg = getFirebaseClientConfigFromEnv();
-    if (!cfg.apiKey || !cfg.authDomain || !cfg.projectId || !cfg.appId) {
+    if (!isValidFirebaseWebApiKey(cfg.apiKey) || !cfg.authDomain || !cfg.projectId || !cfg.appId) {
       return null;
     }
     if (!firebaseAppInstance) {
@@ -181,9 +287,9 @@ export async function googleSignInDirectOAuth(): Promise<{ accessToken: string; 
   }
 
   const clientId = getFirebaseClientConfigFromEnv().oAuthClientId;
-  if (!clientId) {
+  if (!isValidBrowserGoogleOAuthClientId(clientId)) {
     throw new Error(
-      'Google OAuth Client ID is not configured (set VITE_GOOGLE_OAUTH_CLIENT_ID in deployment config, or configure server-side RESEND_API_KEY + verified EMAIL_FROM).'
+      'Browser Google OAuth Client ID (VITE_GOOGLE_OAUTH_CLIENT_ID) is missing or invalid (expected .apps.googleusercontent.com). Use Server-Side Gmail OAuth Sender in the Admin Console (configured via GMAIL_CLIENT_ID + GMAIL_CLIENT_SECRET) or configure valid VITE_FIREBASE_API_KEY / VITE_GOOGLE_OAUTH_CLIENT_ID.'
     );
   }
 
@@ -264,9 +370,16 @@ export async function googleSignInDirectOAuth(): Promise<{ accessToken: string; 
 }
 
 export async function googleSignInForGmail(): Promise<{ accessToken: string; email: string | null }> {
+  const cfgValidation = getFirebaseClientConfigValidation();
   const auth = getFirebaseAuthSafe();
   if (!auth) {
-    return googleSignInDirectOAuth();
+    if (cfgValidation.directOAuthConfigured) {
+      return googleSignInDirectOAuth();
+    }
+    throw new Error(
+      cfgValidation.reason ||
+        'Browser Firebase Sign-In is unavailable because VITE_FIREBASE_API_KEY is missing or invalid. Use Server-Side Gmail OAuth Sender or set valid VITE_FIREBASE_API_KEY / VITE_GOOGLE_OAUTH_CLIENT_ID.'
+    );
   }
 
   const provider = new GoogleAuthProvider();
@@ -295,9 +408,25 @@ export async function googleSignInForGmail(): Promise<{ accessToken: string; ema
       email: result.user?.email || null
     };
   } catch (err: any) {
-    const code = String(err?.code || '');
+    const code = String(err?.code || '').toLowerCase();
+    const msgLower = String(err?.message || '').toLowerCase();
     if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
       throw new Error('Google sign-in window was closed before completion.');
+    }
+    if (
+      code === 'auth/api-key-not-valid' ||
+      code === 'auth/invalid-api-key' ||
+      msgLower.includes('api-key-not-valid')
+    ) {
+      if (isValidBrowserGoogleOAuthClientId(getFirebaseClientConfigFromEnv().oAuthClientId)) {
+        return googleSignInDirectOAuth();
+      }
+      const parsedApiKeyErr = parseGoogleOAuthError(err);
+      throw new Error(
+        parsedApiKeyErr.guidance
+          ? `${parsedApiKeyErr.message} ${parsedApiKeyErr.guidance}`
+          : parsedApiKeyErr.message
+      );
     }
     if (
       code === 'auth/operation-not-allowed' ||

@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
-import { X, ArrowRight, ShieldCheck, Database, Plus, Trash2, Key, Users, Layers, AlertTriangle } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { X, ArrowRight, ShieldCheck, Database, Plus, Trash2, Key, Users, Layers, AlertTriangle, CheckCircle2, Clock } from 'lucide-react';
 import { User, FunctionRule } from '../types.ts';
+import { KNOWN_SERVERLESS_FUNCTIONS, validateMarkovRuleInput } from '../utils/markovRuleValidation.ts';
 
 interface SecurityArchitectureModalProps {
   isOpen: boolean;
@@ -9,6 +10,9 @@ interface SecurityArchitectureModalProps {
   rules: FunctionRule[];
   onAddRule: (current: string, next: string) => Promise<void>;
   onDeleteRule: (id: number) => Promise<void>;
+  onToggleRule?: (id: number, nextActive: boolean) => Promise<void>;
+  isAdmin?: boolean;
+  actionError?: string | null;
 }
 
 export const SecurityArchitectureModal: React.FC<SecurityArchitectureModalProps> = ({
@@ -17,23 +21,80 @@ export const SecurityArchitectureModal: React.FC<SecurityArchitectureModalProps>
   users,
   rules,
   onAddRule,
-  onDeleteRule
+  onDeleteRule,
+  onToggleRule,
+  isAdmin = true,
+  actionError = null
 }) => {
   const [currentFunc, setCurrentFunc] = useState('');
   const [nextFunc, setNextFunc] = useState('');
   const [isAdding, setIsAdding] = useState(false);
+  const [togglingRuleId, setTogglingRuleId] = useState<number | null>(null);
+  const [localActionError, setLocalActionError] = useState<string | null>(null);
+
+  const functionSuggestions = useMemo(() => {
+    const names = new Set<string>(KNOWN_SERVERLESS_FUNCTIONS);
+    for (const r of rules) {
+      if (r.current_function) names.add(r.current_function);
+      if (r.allowed_next_function) names.add(r.allowed_next_function);
+    }
+    return Array.from(names);
+  }, [rules]);
+
+  const validation = useMemo(
+    () => validateMarkovRuleInput(currentFunc, nextFunc, rules),
+    [currentFunc, nextFunc, rules]
+  );
+
+  const hasTypedInput = currentFunc.length > 0 || nextFunc.length > 0;
+  const activeRulesCount = useMemo(
+    () => rules.filter((r) => r.active !== false).length,
+    [rules]
+  );
 
   if (!isOpen) return null;
 
   const handleCreateRule = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentFunc || !nextFunc) return;
+    if (!isAdmin || !validation.valid || isAdding) return;
+    setLocalActionError(null);
     setIsAdding(true);
-    await onAddRule(currentFunc.trim(), nextFunc.trim());
-    setCurrentFunc('');
-    setNextFunc('');
-    setIsAdding(false);
+    try {
+      await onAddRule(currentFunc.trim(), nextFunc.trim());
+      setCurrentFunc('');
+      setNextFunc('');
+    } catch (err: any) {
+      setLocalActionError(err?.message || 'Failed to add transition rule.');
+    } finally {
+      setIsAdding(false);
+    }
   };
+
+  const handleToggleRuleStatus = async (rule: FunctionRule) => {
+    if (!isAdmin || !onToggleRule || togglingRuleId === rule.id) return;
+    const nextActive = !(rule.active !== false);
+    setLocalActionError(null);
+    setTogglingRuleId(rule.id);
+    try {
+      await onToggleRule(rule.id, nextActive);
+    } catch (err: any) {
+      setLocalActionError(err?.message || 'Failed to update rule verification status.');
+    } finally {
+      setTogglingRuleId(null);
+    }
+  };
+
+  const handleDeleteRuleClick = async (id: number) => {
+    if (!isAdmin) return;
+    setLocalActionError(null);
+    try {
+      await onDeleteRule(id);
+    } catch (err: any) {
+      setLocalActionError(err?.message || 'Failed to delete transition rule.');
+    }
+  };
+
+  const displayError = actionError || localActionError;
 
   return (
     <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 font-mono">
@@ -102,10 +163,22 @@ export const SecurityArchitectureModal: React.FC<SecurityArchitectureModalProps>
                 <div className="flex items-center justify-between mb-2">
                   <h4 className="text-white font-bold uppercase text-[11px] flex items-center gap-1.5">
                     <ShieldCheck className="w-3.5 h-3.5 text-[#00ff87]" />
-                    TABLE: function_rules (Allowed Paths)
+                    Sequential Markov Transition Rules Matrix
                   </h4>
-                  <span className="text-[10px] text-[#6b7c96]">{rules.length} Active Rules</span>
+                  <span className="text-[10px] text-[#6b7c96]">
+                    {activeRulesCount}/{rules.length} Active
+                  </span>
                 </div>
+
+                {displayError && (
+                  <div
+                    role="alert"
+                    data-testid="modal-rule-action-error"
+                    className="mb-3 px-2.5 py-2 rounded border border-[#ff4a6b]/40 bg-[#ff4a6b]/10 text-[#ff4a6b] text-[10px]"
+                  >
+                    {displayError}
+                  </div>
+                )}
 
                 {/* Flow Graph Preview */}
                 <div className="p-2.5 bg-[#131c2e] rounded border border-[#223452] mb-3">
@@ -121,53 +194,133 @@ export const SecurityArchitectureModal: React.FC<SecurityArchitectureModalProps>
                   </div>
                 </div>
 
-                <div className="space-y-1.5 max-h-40 overflow-y-auto">
-                  {rules.map((rule) => (
-                    <div
-                      key={rule.id}
-                      className="flex items-center justify-between p-2 rounded bg-[#131c2e] border border-[#1e293b]"
-                    >
-                      <div className="flex items-center gap-1.5 text-[11px]">
-                        <span className="text-[#00d2ff]">{rule.current_function}</span>
-                        <ArrowRight className="w-3 h-3 text-[#6b7c96]" />
-                        <span className="text-[#00ff87]">{rule.allowed_next_function}</span>
-                      </div>
-                      <button
-                        onClick={() => onDeleteRule(rule.id)}
-                        className="text-[#6b7c96] hover:text-[#ff4a6b] p-1 transition-colors"
-                        title="Delete rule"
+                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
+                  {rules.map((rule) => {
+                    const isRuleActive = rule.active !== false;
+                    const isUpdating = togglingRuleId === rule.id;
+                    return (
+                      <div
+                        key={rule.id}
+                        data-testid={`modal-markov-rule-${rule.id}`}
+                        className={`flex items-center justify-between gap-2 p-2 rounded border transition-colors ${
+                          isRuleActive
+                            ? 'bg-[#131c2e] border-[#1e293b]'
+                            : 'bg-[#131c2e]/60 border-amber-500/30'
+                        }`}
                       >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </div>
-                  ))}
+                        <div className="flex items-center gap-1.5 text-[11px] min-w-0 flex-wrap">
+                          <span className="text-[#00d2ff] truncate">{rule.current_function}</span>
+                          <ArrowRight className="w-3 h-3 text-[#6b7c96] shrink-0" />
+                          <span className="text-[#00ff87] truncate">{rule.allowed_next_function}</span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span
+                            data-testid={`modal-rule-status-${rule.id}`}
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold uppercase ${
+                              isRuleActive
+                                ? 'bg-emerald-500/15 text-[#00ff87] border border-emerald-500/30'
+                                : 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
+                            }`}
+                          >
+                            {isRuleActive ? (
+                              <CheckCircle2 className="w-2.5 h-2.5" />
+                            ) : (
+                              <Clock className="w-2.5 h-2.5" />
+                            )}
+                            {isRuleActive ? 'Active' : 'Pending Verification'}
+                          </span>
+                          {onToggleRule && (
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={isRuleActive}
+                              aria-label={`Toggle rule ${rule.current_function} to ${rule.allowed_next_function}`}
+                              data-testid={`modal-rule-toggle-${rule.id}`}
+                              disabled={!isAdmin || isUpdating}
+                              onClick={() => handleToggleRuleStatus(rule)}
+                              title={isRuleActive ? 'Set rule to Pending Verification' : 'Activate rule in database'}
+                              className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full border transition-colors focus:outline-none disabled:opacity-50 ${
+                                isRuleActive
+                                  ? 'bg-emerald-500/80 border-emerald-400'
+                                  : 'bg-slate-700 border-slate-500'
+                              }`}
+                            >
+                              <span
+                                className={`inline-block h-3 w-3 transform rounded-full bg-white transition-transform ${
+                                  isRuleActive ? 'translate-x-3.5' : 'translate-x-0.5'
+                                }`}
+                              />
+                            </button>
+                          )}
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteRuleClick(rule.id)}
+                              className="text-[#6b7c96] hover:text-[#ff4a6b] p-1 transition-colors"
+                              title="Delete rule"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 
               {/* Add New Rule Form */}
-              <form onSubmit={handleCreateRule} className="mt-3 pt-3 border-t border-[#1e293b] flex gap-2">
-                <input
-                  type="text"
-                  placeholder="Current function"
-                  value={currentFunc}
-                  onChange={(e) => setCurrentFunc(e.target.value)}
-                  className="flex-1 p-1.5 bg-[#131c2e] border border-[#334e78] rounded text-white text-[10px] focus:outline-none focus:border-[#00d2ff]"
-                />
-                <input
-                  type="text"
-                  placeholder="Allowed next"
-                  value={nextFunc}
-                  onChange={(e) => setNextFunc(e.target.value)}
-                  className="flex-1 p-1.5 bg-[#131c2e] border border-[#334e78] rounded text-white text-[10px] focus:outline-none focus:border-[#00d2ff]"
-                />
-                <button
-                  type="submit"
-                  disabled={isAdding || !currentFunc || !nextFunc}
-                  className="px-2.5 py-1 bg-[#00d2ff] text-black font-bold text-[10px] rounded hover:bg-white transition-colors disabled:opacity-50 flex items-center gap-1"
-                >
-                  <Plus className="w-3 h-3" />
-                  <span>Add</span>
-                </button>
+              <form onSubmit={handleCreateRule} className="mt-3 pt-3 border-t border-[#1e293b] space-y-2">
+                <datalist id="modal-markov-function-patterns">
+                  {functionSuggestions.map((fn) => (
+                    <option key={fn} value={fn} />
+                  ))}
+                </datalist>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    list="modal-markov-function-patterns"
+                    placeholder="Current function"
+                    value={currentFunc}
+                    onChange={(e) => setCurrentFunc(e.target.value)}
+                    disabled={!isAdmin}
+                    aria-invalid={currentFunc.length > 0 && !validation.currentValid}
+                    className={`flex-1 p-1.5 bg-[#131c2e] border rounded text-white text-[10px] focus:outline-none ${
+                      currentFunc.length > 0 && !validation.currentValid
+                        ? 'border-[#ff4a6b] focus:border-[#ff4a6b]'
+                        : 'border-[#334e78] focus:border-[#00d2ff]'
+                    }`}
+                  />
+                  <input
+                    type="text"
+                    list="modal-markov-function-patterns"
+                    placeholder="Allowed next"
+                    value={nextFunc}
+                    onChange={(e) => setNextFunc(e.target.value)}
+                    disabled={!isAdmin}
+                    aria-invalid={(nextFunc.length > 0 && !validation.nextValid) || validation.identical}
+                    className={`flex-1 p-1.5 bg-[#131c2e] border rounded text-white text-[10px] focus:outline-none ${
+                      (nextFunc.length > 0 && !validation.nextValid) || validation.identical
+                        ? 'border-[#ff4a6b] focus:border-[#ff4a6b]'
+                        : 'border-[#334e78] focus:border-[#00d2ff]'
+                    }`}
+                  />
+                  <button
+                    type="submit"
+                    disabled={!isAdmin || isAdding || !validation.valid}
+                    className="px-2.5 py-1 bg-[#00d2ff] text-black font-bold text-[10px] rounded hover:bg-white transition-colors disabled:opacity-50 flex items-center gap-1"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>Add</span>
+                  </button>
+                </div>
+                {hasTypedInput && !validation.valid && (
+                  <p data-testid="modal-rule-validation-error" className="text-[10px] text-[#ff4a6b]">
+                    {validation.formError ||
+                      (currentFunc.length > 0 ? validation.currentError : null) ||
+                      (nextFunc.length > 0 ? validation.nextError : null)}
+                  </p>
+                )}
               </form>
             </div>
 

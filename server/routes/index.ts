@@ -15,11 +15,16 @@ import { authenticateMiddleware } from '../middleware/authenticate.ts';
 import { requireRole } from '../middleware/authorize.ts';
 import { loginRateLimitMiddleware } from '../middleware/rateLimiter.ts';
 import { userRepository } from '../repositories/user.repository.ts';
-import { policyRepository } from '../repositories/policy.repository.ts';
+import {
+  ConcurrentPolicyConflictError,
+  DuplicateMarkovRuleError,
+  policyRepository
+} from '../repositories/policy.repository.ts';
 import { auditRepository } from '../repositories/audit.repository.ts';
 import { sessionRepository } from '../repositories/session.repository.ts';
 import { passwordRequestRepository } from '../repositories/password-request.repository.ts';
 import { usernameRequestRepository } from '../repositories/username-request.repository.ts';
+import { functionRepository } from '../repositories/function.repository.ts';
 import { verificationService } from '../services/verification.service.ts';
 import { authService } from '../services/auth.service.ts';
 import { emailAuthService } from '../services/emailAuth.service.ts';
@@ -31,9 +36,17 @@ import {
   startGmailOAuthConnect
 } from '../services/gmailOAuth.service.ts';
 import {
+  buildGmailOAuthBindingClearCookie,
+  buildGmailOAuthBindingSetCookie,
+  GMAIL_CALLBACK_PATH,
+  GMAIL_OAUTH_BINDING_COOKIE,
+  parseCookieHeader,
   renderGmailOAuthPopupHtml,
-  sanitizeTrustedAppOrigin
+  sanitizeOAuthAuthorizationCode,
+  sanitizeTrustedAppOrigin,
+  validateFinalGmailCallbackUrl
 } from '../../src/utils/gmailOAuthCrypto.ts';
+import { logger } from '../utils/logger.ts';
 import { sanitizeRealtimeEventPayload } from './v1/realtime.routes.ts';
 import { db } from '../db.ts';
 import adminSecurityRouter, {
@@ -54,6 +67,7 @@ import {
   generateRecoveryCodes,
   getTotpRemainingSeconds
 } from '../../src/utils/mfa.ts';
+import { CONFIG } from '../config/env.ts';
 
 function resolvePublicRequestOrigin(req: Request): string {
   const xfProto = typeof req.headers['x-forwarded-proto'] === 'string'
@@ -292,8 +306,13 @@ rootRouter.patch(
   }
 );
 
-// 3. System Overview & Security Reporting (Backwards Compatibility)
-rootRouter.get('/system/overview', analyticsController.getOverview);
+// 3. System Overview & Security Reporting (Protected: Authenticated SecOps/Admin/Analyst/Auditor only)
+rootRouter.get(
+  '/system/overview',
+  authenticateMiddleware,
+  requireRole('Super Administrator', 'Security Administrator', 'Security Analyst', 'Auditor', 'Admin'),
+  analyticsController.getOverview
+);
 
 rootRouter.get(
   '/system/security-report',
@@ -403,8 +422,8 @@ rootRouter.get(
     }
 
     return res.json({ success: true, report: reportData });
-  } catch (err: any) {
-    return res.status(500).json({ error: 'Failed to generate security report', trace: err?.message || String(err) });
+  } catch {
+    return res.status(500).json({ error: 'Failed to generate security report' });
   }
 });
 
@@ -414,8 +433,30 @@ rootRouter.get('/system/policy-config', (req, res) => {
 });
 
 rootRouter.post('/system/policy-config', authenticateMiddleware, requireRole('Super Administrator', 'Security Administrator', 'Admin'), (req, res) => {
-  const updated = policyRepository.updatePolicy(req.body);
-  res.json({ success: true, policyConfig: updated });
+  try {
+    const updated = policyRepository.updatePolicy(req.body || {});
+    const caller = req.user?.username || 'secops_admin';
+    auditRepository.record({
+      username: caller,
+      requested_function: '/api/system/policy-config',
+      calculated_risk: 0,
+      status: 'ALLOWED',
+      reason: `[POLICY MUTATION] Security policy updated by ${caller}. Max risk: ${updated.maxRiskThreshold}%, Sequence penalty: ${updated.sequenceViolationPenalty}%`,
+      verification_latency_ms: 0.9,
+      event_type: 'POLICY_UPDATED'
+    });
+    return res.json({ success: true, policyConfig: updated });
+  } catch (err: any) {
+    if (err instanceof ConcurrentPolicyConflictError) {
+      return res.status(409).json({
+        success: false,
+        errorCode: err.errorCode,
+        error: err.message,
+        policyConfig: err.currentState
+      });
+    }
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to update security policy.' });
+  }
 });
 
 // 5. Auth Status & Clearance Check
@@ -434,7 +475,7 @@ rootRouter.get('/auth/status', (req: Request, res: Response) => {
     found: true,
     status: user.status,
     approved: user.status === 'APPROVED',
-    user: userRepository.sanitize(user),
+    user: userRepository.sanitizePublicStatus(user),
     role: user.role,
     userRisk: user.base_risk_score
   });
@@ -626,6 +667,23 @@ rootRouter.patch('/system/users/:username', authenticateMiddleware, requireRole(
   }
 
   const updated = userRepository.update(user.id, allowedUpdates);
+  if (allowedUpdates.status === 'SUSPENDED' || allowedUpdates.status === 'REJECTED') {
+    sessionRepository.revoke({
+      userId: user.id,
+      username: user.username,
+      revokedBy: req.user?.username || 'secops_admin',
+      reason: `Account status changed to ${allowedUpdates.status}`
+    });
+    auditRepository.record({
+      username: req.user?.username || 'secops_admin',
+      requested_function: `/api/system/users/${user.username}`,
+      calculated_risk: allowedUpdates.status === 'SUSPENDED' ? 60 : 40,
+      status: 'ALLOWED',
+      reason: `[USER STATUS ${allowedUpdates.status}] Principal [${user.username}] set to ${allowedUpdates.status} and active sessions revoked.`,
+      verification_latency_ms: 0.6,
+      event_type: allowedUpdates.status === 'SUSPENDED' ? 'USER_SUSPENDED' : 'USER_REJECTED'
+    });
+  }
   return res.json({ success: true, user: updated ? userRepository.sanitize(updated) : null });
 });
 
@@ -900,7 +958,7 @@ rootRouter.post(
       trustedOrigin;
     const out = startGmailOAuthConnect({
       adminUser: req.user!,
-      adminSessionId: req.adminSessionId || req.header('X-Admin-Session-ID')?.trim(),
+      adminSessionId: req.adminSessionId || req.session?.id,
       appOrigin: trustedOrigin,
       openerOrigin: trustedOpenerOrigin,
       ipAddress: req.ip
@@ -908,7 +966,20 @@ rootRouter.post(
     if (!out.success) {
       return res.status(out.status).json(out);
     }
-    return res.json(out);
+    const { browserBindingToken, ...publicOut } = out;
+    if (browserBindingToken) {
+      const xfProto = typeof req.headers['x-forwarded-proto'] === 'string' ? req.headers['x-forwarded-proto'].toLowerCase() : '';
+      const isHttps = trustedOrigin.startsWith('https://') || xfProto.includes('https') || req.secure;
+      res.setHeader(
+        'Set-Cookie',
+        buildGmailOAuthBindingSetCookie({
+          token: browserBindingToken,
+          isHttps,
+          maxAgeSeconds: 600
+        })
+      );
+    }
+    return res.json(publicOut);
   }
 );
 
@@ -926,35 +997,65 @@ rootRouter.post(
   }
 );
 
-rootRouter.get('/oauth/gmail/callback', async (req: Request, res: Response) => {
-  const code = typeof req.query?.code === 'string' ? req.query.code : undefined;
-  const state = typeof req.query?.state === 'string' ? req.query.state : undefined;
-  const error = typeof req.query?.error === 'string' ? req.query.error : undefined;
-  const errorDescription = typeof req.query?.error_description === 'string' ? req.query.error_description : undefined;
+rootRouter.get(
+  /^\/oauth\/gmail\/callback(?:\/|\s|%20|copy|copied)*$/i,
+  async (req: Request, res: Response) => {
+    const resolvedOrigin = resolvePublicRequestOrigin(req);
+    const reconstructedCallbackUrl = `${resolvedOrigin}${GMAIL_CALLBACK_PATH}`;
+    const callbackUrlValidation = validateFinalGmailCallbackUrl(reconstructedCallbackUrl);
+    const xfProto = typeof req.headers['x-forwarded-proto'] === 'string' ? req.headers['x-forwarded-proto'].toLowerCase() : '';
+    const isHttps = resolvedOrigin.startsWith('https://') || xfProto.includes('https') || req.secure;
 
-  const result = await handleGmailOAuthCallback({
-    code,
-    state,
-    error,
-    errorDescription,
-    ipAddress: req.ip
-  });
+    if (!callbackUrlValidation.valid) {
+      res.status(400);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Set-Cookie', buildGmailOAuthBindingClearCookie(isHttps));
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      return res.send(
+        renderGmailOAuthPopupHtml({
+          success: false,
+          connectionState: 'FAILED',
+          errorCode: 'GMAIL_CALLBACK_URL_INVALID',
+          message: callbackUrlValidation.reason || `Invalid callback URL format; expected ${GMAIL_CALLBACK_PATH}.`,
+          allowedOrigins: [process.env.APP_URL, process.env.ZERO_TRUST_ORIGIN, resolvedOrigin]
+        })
+      );
+    }
 
-  res.status(result.status);
-  res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  return res.send(
-    renderGmailOAuthPopupHtml({
-      success: result.success,
-      connectionState: result.connectionState,
-      senderEmail: result.senderEmail,
-      errorCode: result.errorCode,
-      message: result.message,
-      openerOrigin: result.openerOrigin,
-      allowedOrigins: [process.env.APP_URL, process.env.ZERO_TRUST_ORIGIN, resolvePublicRequestOrigin(req)]
-    })
-  );
-});
+    const rawCode = typeof req.query?.code === 'string' ? req.query.code : undefined;
+    const codeCheck = rawCode !== undefined ? sanitizeOAuthAuthorizationCode(rawCode) : null;
+    const rawState = typeof req.query?.state === 'string' ? req.query.state.replace(/[\r\n\t\0]/g, '').trim() : undefined;
+    const error = typeof req.query?.error === 'string' ? req.query.error.trim() : undefined;
+    const errorDescription =
+      typeof req.query?.error_description === 'string' ? req.query.error_description.trim() : undefined;
+    const browserBindingCookie = parseCookieHeader(req.headers.cookie, GMAIL_OAUTH_BINDING_COOKIE);
+
+    const result = await handleGmailOAuthCallback({
+      code: codeCheck && codeCheck.valid ? codeCheck.code : rawCode,
+      state: rawState,
+      error,
+      errorDescription,
+      browserBindingCookie,
+      ipAddress: req.ip
+    });
+
+    res.status(result.status);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Set-Cookie', buildGmailOAuthBindingClearCookie(isHttps));
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.send(
+      renderGmailOAuthPopupHtml({
+        success: result.success,
+        connectionState: result.connectionState,
+        senderEmail: result.senderEmail,
+        errorCode: result.errorCode,
+        message: result.message,
+        openerOrigin: result.openerOrigin,
+        allowedOrigins: [process.env.APP_URL, process.env.ZERO_TRUST_ORIGIN, resolvedOrigin]
+      })
+    );
+  }
+);
 
 rootRouter.post(
   '/system/email-config/admin',
@@ -962,9 +1063,10 @@ rootRouter.post(
   requireRole('Super Administrator', 'Security Administrator', 'Admin'),
   async (req: Request, res: Response) => {
     const originHeader = typeof req.headers['origin'] === 'string' ? req.headers['origin'].trim() : '';
-    const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'http';
-    const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'localhost:3000';
-    const appOrigin = (originHeader || `${proto}://${host}`).replace(/\/+$/, '');
+    const resolvedOrigin = resolvePublicRequestOrigin(req);
+    const appOrigin =
+      sanitizeTrustedAppOrigin(originHeader, [resolvedOrigin, process.env.APP_URL, process.env.ZERO_TRUST_ORIGIN]) ||
+      resolvedOrigin;
     const transientGmailAccessToken =
       typeof req.headers['x-gmail-access-token'] === 'string' && req.headers['x-gmail-access-token'].trim().length >= 16
         ? req.headers['x-gmail-access-token'].trim()
@@ -987,6 +1089,8 @@ rootRouter.post(
     if (!out.success) {
       return res.status(out.status || 400).json({
         success: false,
+        ...(out.errorCode ? { errorCode: out.errorCode } : {}),
+        ...(out.retryAfterSeconds ? { retryAfterSeconds: out.retryAfterSeconds } : {}),
         error: out.error,
         config: out.config,
         providerStatus: out.providerStatus,
@@ -1036,9 +1140,12 @@ rootRouter.post(
         ? req.body.configuredEmail.trim()
         : undefined;
     const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : undefined;
-    const adminSessionId = req.adminSessionId || req.header('X-Admin-Session-ID')?.trim();
+    const adminSessionId = req.adminSessionId || req.session?.id;
+    const originHeader = typeof req.headers['origin'] === 'string' ? req.headers['origin'].trim() : '';
+    const resolvedOrigin = resolvePublicRequestOrigin(req);
     const appOrigin =
-      (req.headers.origin as string | undefined) || `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
+      sanitizeTrustedAppOrigin(originHeader, [resolvedOrigin, process.env.APP_URL, process.env.ZERO_TRUST_ORIGIN]) ||
+      resolvedOrigin;
     const transientGmailAccessToken = req.header('X-Gmail-Access-Token')?.trim() || undefined;
 
     const out = await emailAuthService.directActivateAdminEmail({
@@ -1054,6 +1161,7 @@ rootRouter.post(
       return res.status(out.status || 400).json({
         success: false,
         ...(out.errorCode ? { errorCode: out.errorCode } : {}),
+        ...(out.retryAfterSeconds ? { retryAfterSeconds: out.retryAfterSeconds } : {}),
         error: out.error,
         config: out.config,
         providerStatus: out.providerStatus,
@@ -1085,6 +1193,130 @@ rootRouter.post(
   }
 );
 
+rootRouter.get('/system/email-config/admin/verify', (req: Request, res: Response, next: any) => {
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  const queryToken = typeof req.query?.token === 'string' ? req.query.token.trim() : '';
+  if (queryToken) {
+    const out = emailAuthService.verifyOwnershipToken(queryToken);
+    if (!out.success) {
+      return res.status(out.status || 400).json({ success: false, errorCode: 'ADMIN_EMAIL_VERIFY_FAILED', error: out.error });
+    }
+    return res.json({
+      success: true,
+      requestType: out.requestType,
+      username: out.username,
+      maskedEmail: out.maskedEmail,
+      requiresAdminApproval: out.requiresAdminApproval,
+      message: `Administrator email ownership verified for ${out.maskedEmail}.`
+    });
+  }
+  return authenticateMiddleware(req, res, () => {
+    requireRole('Super Administrator', 'Security Administrator', 'Admin')(req, res, async () => {
+      const originHeader = typeof req.headers['origin'] === 'string' ? req.headers['origin'].trim() : '';
+      const resolvedOrigin = resolvePublicRequestOrigin(req);
+      const appOrigin =
+        sanitizeTrustedAppOrigin(originHeader, [resolvedOrigin, process.env.APP_URL, process.env.ZERO_TRUST_ORIGIN]) ||
+        resolvedOrigin;
+      const adminCfg = emailAuthService.getAdminEmailConfig();
+      const providerStatus = await getLiveEmailProviderStatus(appOrigin);
+      return res.json({
+        success: true,
+        ...adminCfg,
+        providerStatus
+      });
+    });
+  });
+});
+
+rootRouter.post('/system/email-config/admin/verify', (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  const bodyToken = typeof req.body?.token === 'string' ? req.body.token.trim() : typeof req.query?.token === 'string' ? req.query.token.trim() : '';
+  if (bodyToken) {
+    const out = emailAuthService.verifyOwnershipToken(bodyToken);
+    if (!out.success) {
+      return res.status(out.status || 400).json({ success: false, errorCode: 'ADMIN_EMAIL_VERIFY_FAILED', error: out.error });
+    }
+    return res.json({
+      success: true,
+      requestType: out.requestType,
+      username: out.username,
+      maskedEmail: out.maskedEmail,
+      requiresAdminApproval: out.requiresAdminApproval,
+      message: `Administrator email ownership verified for ${out.maskedEmail}.`
+    });
+  }
+
+  return authenticateMiddleware(req, res, () => {
+    requireRole('Super Administrator', 'Security Administrator', 'Admin')(req, res, async () => {
+      const rawEmail =
+        typeof req.body?.email === 'string'
+          ? req.body.email.trim()
+          : typeof req.body?.configuredEmail === 'string'
+          ? req.body.configuredEmail.trim()
+          : undefined;
+      const originHeader = typeof req.headers['origin'] === 'string' ? req.headers['origin'].trim() : '';
+      const resolvedOrigin = resolvePublicRequestOrigin(req);
+      const appOrigin =
+        sanitizeTrustedAppOrigin(originHeader, [resolvedOrigin, process.env.APP_URL, process.env.ZERO_TRUST_ORIGIN]) ||
+        resolvedOrigin;
+      const transientGmailAccessToken = req.header('X-Gmail-Access-Token')?.trim() || undefined;
+
+      const out = await emailAuthService.requestAdminEmailVerificationOrChange({
+        adminUser: req.user!,
+        rawEmail,
+        appOrigin,
+        transientGmailAccessToken
+      });
+      if (!out.success) {
+        return res.status(out.status || 400).json({
+          success: false,
+          ...(out.errorCode ? { errorCode: out.errorCode } : {}),
+          ...(out.retryAfterSeconds ? { retryAfterSeconds: out.retryAfterSeconds } : {}),
+          error: out.error,
+          config: out.config,
+          providerStatus: out.providerStatus,
+          verificationEmailSent: Boolean(out.verificationEmailSent),
+          provider: out.provider,
+          deliveryError: out.deliveryError
+        });
+      }
+      return res.json({
+        success: true,
+        config: out.config,
+        providerStatus: out.providerStatus,
+        verificationEmailSent: out.verificationEmailSent,
+        provider: out.provider,
+        providerMessageId: out.providerMessageId,
+        message: `Ownership verification email dispatched to ${out.config?.configuredEmail}.`
+      });
+    });
+  });
+});
+
+rootRouter.all('/system/email-config/admin/verify', (req: Request, res: Response) => {
+  return res.status(405).json({
+    success: false,
+    errorCode: 'METHOD_NOT_ALLOWED',
+    error: `Method ${req.method} is not allowed on /api/system/email-config/admin/verify. Use GET or POST.`
+  });
+});
+
+rootRouter.all('/system/email-config/admin/direct-activate', (req: Request, res: Response) => {
+  return res.status(405).json({
+    success: false,
+    errorCode: 'METHOD_NOT_ALLOWED',
+    error: `Method ${req.method} is not allowed on /api/system/email-config/admin/direct-activate. Use POST.`
+  });
+});
+
+rootRouter.all('/system/email-config/admin', (req: Request, res: Response) => {
+  return res.status(405).json({
+    success: false,
+    errorCode: 'METHOD_NOT_ALLOWED',
+    error: `Method ${req.method} is not allowed on /api/system/email-config/admin. Use GET or POST.`
+  });
+});
+
 rootRouter.post(
   '/system/users/:username/renew-email-permission',
   authenticateMiddleware,
@@ -1111,16 +1343,46 @@ rootRouter.post(
   }
 );
 
+const VALID_EMAIL_QUEUE_STATUS_FILTERS = new Set(['ALL', 'PENDING', 'APPROVED', 'REJECTED', 'EXPIRED', 'CANCELLED']);
+
 rootRouter.get(
   '/system/email-requests',
   authenticateMiddleware,
   requireRole('Super Administrator', 'Security Administrator', 'Admin'),
   (req: Request, res: Response) => {
-    const status = typeof req.query?.status === 'string' ? req.query.status : 'ALL';
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    const rawStatus = typeof req.query?.status === 'string' ? req.query.status.trim().toUpperCase() : 'ALL';
+    const status = rawStatus || 'ALL';
+    if (!VALID_EMAIL_QUEUE_STATUS_FILTERS.has(status)) {
+      return res.status(400).json({
+        success: false,
+        errorCode: 'INVALID_STATUS_FILTER',
+        error: `Unsupported email queue status filter '${status}'.`
+      });
+    }
     const requests = emailAuthService.listEmailAssociationRequests({ status });
-    return res.json({ success: true, requests });
+    const debugMeta = {
+      route: '/api/system/email-requests',
+      statusFilter: status,
+      count: requests.length,
+      contentType: 'application/json; charset=utf-8'
+    };
+    console.debug('[DEBUG] Refresh Email Queue JSON response:', debugMeta);
+    logger.info('EMAIL_QUEUE_REFRESH', 'Returned email association queue as strict JSON.', {
+      correlationId: req.traceId,
+      metadata: debugMeta
+    });
+    return res.status(200).json({ success: true, requests });
   }
 );
+
+rootRouter.all('/system/email-requests', (req: Request, res: Response) => {
+  return res.status(405).json({
+    success: false,
+    errorCode: 'METHOD_NOT_ALLOWED',
+    error: `Method ${req.method} is not allowed on /api/system/email-requests. Use GET.`
+  });
+});
 
 rootRouter.post(
   '/system/email-requests/:id/approve',
@@ -1211,36 +1473,197 @@ rootRouter.get('/system/email-delivery-logs', authenticateMiddleware, (req: Requ
 // 7. Session Revocation Routes
 rootRouter.post(['/auth/revoke-session', '/system/sessions/revoke'], authenticateMiddleware, authController.revokeSession);
 
-// 8. System Reset & Clear
+// 8. System Reset & Clear (Strict Admin RBAC + Production Fail-Closed + Explicit Confirmation)
+function assertDestructiveDevActionAllowed(req: Request, res: Response, actionPath: string): boolean {
+  if (CONFIG.IS_PROD || process.env.ENVIRONMENT === 'production') {
+    auditRepository.record({
+      username: req.user?.username || 'unknown',
+      requested_function: actionPath,
+      calculated_risk: 95,
+      status: 'BLOCKED',
+      reason: `[PRODUCTION SAFE-GUARD] Blocked destructive operation ${actionPath} in production runtime.`,
+      verification_latency_ms: 0.5,
+      event_type: 'SECURITY_POLICY_VIOLATION'
+    });
+    res.status(403).json({
+      success: false,
+      errorCode: 'DESTRUCTIVE_RESET_BLOCKED_IN_PRODUCTION',
+      error: 'Destructive database reset and audit ledger clearing are disabled in production environments.'
+    });
+    return false;
+  }
+
+  const confirmed = req.body?.confirm === true || req.header('X-Confirm-Destructive-Action') === 'CONFIRM';
+  if (!confirmed) {
+    auditRepository.record({
+      username: req.user?.username || 'unknown',
+      requested_function: actionPath,
+      calculated_risk: 60,
+      status: 'BLOCKED',
+      reason: `[CONFIRMATION REQUIRED] Blocked unconfirmed destructive operation ${actionPath}.`,
+      verification_latency_ms: 0.4,
+      event_type: 'SECURITY_POLICY_VIOLATION'
+    });
+    res.status(400).json({
+      success: false,
+      errorCode: 'DESTRUCTIVE_CONFIRMATION_REQUIRED',
+      error: 'Explicit confirmation ({ confirm: true } or X-Confirm-Destructive-Action: CONFIRM) is required.'
+    });
+    return false;
+  }
+
+  return true;
+}
+
 rootRouter.post('/system/reset', authenticateMiddleware, requireRole('Super Administrator', 'Security Administrator', 'Admin'), (req, res) => {
+  if (!assertDestructiveDevActionAllowed(req, res, '/api/system/reset')) return;
+  const actor = req.user!.username;
   userRepository.reset();
   policyRepository.reset();
   auditRepository.clear();
   sessionRepository.reset();
   db.reset();
+  auditRepository.record({
+    username: actor,
+    requested_function: '/api/system/reset',
+    calculated_risk: 25,
+    status: 'ALLOWED',
+    reason: `[SYSTEM RESET] Non-production baseline reset executed by Administrator [${actor}].`,
+    verification_latency_ms: 1.0,
+    event_type: 'SYSTEM_RESET_EXECUTED'
+  });
   res.json({ success: true, message: 'Database reset to factory test seed baseline.', policyConfig: policyRepository.getPolicy() });
 });
 
 rootRouter.post('/system/clearLogs', authenticateMiddleware, requireRole('Super Administrator', 'Security Administrator', 'Admin'), (req, res) => {
+  if (!assertDestructiveDevActionAllowed(req, res, '/api/system/clearLogs')) return;
+  const actor = req.user!.username;
   auditRepository.clear();
   db.clearLogs();
+  auditRepository.record({
+    username: actor,
+    requested_function: '/api/system/clearLogs',
+    calculated_risk: 25,
+    status: 'ALLOWED',
+    reason: `[AUDIT LEDGER CLEARED] Non-production log clear executed by Administrator [${actor}].`,
+    verification_latency_ms: 0.8,
+    event_type: 'AUDIT_LEDGER_CLEARED'
+  });
   res.json({ success: true, message: 'Security audit logs cleared.' });
 });
 
 // 9. Rule Management
+rootRouter.get('/system/rules', authenticateMiddleware, (req, res) => {
+  res.json({ success: true, rules: policyRepository.getRules() });
+});
+
 rootRouter.post('/system/rules', authenticateMiddleware, requireRole('Super Administrator', 'Security Administrator', 'Admin'), (req, res) => {
-  const { current_function, allowed_next_function } = req.body;
+  const current_function = typeof req.body?.current_function === 'string' ? req.body.current_function.trim() : '';
+  const allowed_next_function = typeof req.body?.allowed_next_function === 'string' ? req.body.allowed_next_function.trim() : '';
   if (!current_function || !allowed_next_function) {
     return res.status(400).json({ error: 'Missing current_function or allowed_next_function' });
   }
-  const rule = policyRepository.addRule(current_function, allowed_next_function);
-  res.json({ success: true, rule });
+  const fnPattern = /^[a-zA-Z][a-zA-Z0-9_-]{1,63}$/;
+  if (!fnPattern.test(current_function) || !fnPattern.test(allowed_next_function)) {
+    return res.status(400).json({
+      error: 'Function names must match identifier pattern (2-64 alphanumeric, _ or - characters, starting with a letter).'
+    });
+  }
+  if (current_function.toLowerCase() === allowed_next_function.toLowerCase()) {
+    return res.status(400).json({ error: 'current_function and allowed_next_function cannot be identical.' });
+  }
+  if (req.body?.active !== undefined && typeof req.body.active !== 'boolean') {
+    return res.status(400).json({ error: 'active must be a boolean value.' });
+  }
+  const active = typeof req.body?.active === 'boolean' ? req.body.active : true;
+  try {
+    const rule = policyRepository.addRule(current_function, allowed_next_function, active);
+    const caller = req.user?.username || 'secops_admin';
+    auditRepository.record({
+      username: caller,
+      requested_function: '/api/system/rules',
+      calculated_risk: 0,
+      status: 'ALLOWED',
+      reason: `[RULE CREATED] Markov rule #${rule.id} (${rule.current_function} -> ${rule.allowed_next_function}) created with active=${rule.active ? 'ACTIVE' : 'PENDING_VERIFICATION'} by ${caller}.`,
+      verification_latency_ms: 0.7,
+      event_type: 'POLICY_UPDATED'
+    });
+    return res.json({ success: true, rule });
+  } catch (err: any) {
+    if (err instanceof DuplicateMarkovRuleError || /UNIQUE constraint/i.test(err?.message || '')) {
+      return res.status(409).json({
+        success: false,
+        errorCode: 'DUPLICATE_RULE',
+        error: err?.message || `Transition rule "${current_function} -> ${allowed_next_function}" already exists.`,
+        ...(err?.existingRule ? { rule: err.existingRule } : {})
+      });
+    }
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to add Markov rule.' });
+  }
+});
+
+rootRouter.patch('/system/rules/:id', authenticateMiddleware, requireRole('Super Administrator', 'Security Administrator', 'Admin'), (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'Valid numeric rule id is required.' });
+  }
+  if (req.body?.active !== undefined && typeof req.body.active !== 'boolean') {
+    return res.status(400).json({ error: 'active must be a boolean value.' });
+  }
+  if (req.body?.expectedActive !== undefined && typeof req.body.expectedActive !== 'boolean') {
+    return res.status(400).json({ error: 'expectedActive must be a boolean value when provided.' });
+  }
+  const active = typeof req.body?.active === 'boolean' ? req.body.active : undefined;
+  const expectedActive = typeof req.body?.expectedActive === 'boolean' ? req.body.expectedActive : undefined;
+  try {
+    const rule = policyRepository.setRuleActive(id, active, expectedActive);
+    if (!rule) {
+      return res.status(404).json({ error: 'Rule not found.' });
+    }
+    const caller = req.user?.username || 'secops_admin';
+    auditRepository.record({
+      username: caller,
+      requested_function: `/api/system/rules/${id}`,
+      calculated_risk: 0,
+      status: 'ALLOWED',
+      reason: `[RULE STATUS MUTATION] Markov rule #${id} (${rule.current_function} -> ${rule.allowed_next_function}) set to ${rule.active ? 'ACTIVE' : 'PENDING_VERIFICATION'} by ${caller}.`,
+      verification_latency_ms: 0.6,
+      event_type: 'POLICY_UPDATED'
+    });
+    return res.json({ success: true, rule });
+  } catch (err: any) {
+    if (err instanceof ConcurrentPolicyConflictError) {
+      return res.status(409).json({
+        success: false,
+        errorCode: err.errorCode,
+        error: err.message,
+        rule: err.currentState
+      });
+    }
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to update rule status.' });
+  }
 });
 
 rootRouter.delete('/system/rules/:id', authenticateMiddleware, requireRole('Super Administrator', 'Security Administrator', 'Admin'), (req, res) => {
   const id = parseInt(req.params.id, 10);
-  const ok = policyRepository.deleteRule(id);
-  res.json({ success: ok });
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: 'Valid numeric rule id is required.' });
+  }
+  const out = policyRepository.deleteRuleWithInfo(id);
+  if (!out.deleted || !out.rule) {
+    return res.status(404).json({ error: 'Rule not found.' });
+  }
+  const caller = req.user?.username || 'secops_admin';
+  auditRepository.record({
+    username: caller,
+    requested_function: `/api/system/rules/${id}`,
+    calculated_risk: 0,
+    status: 'ALLOWED',
+    reason: `[RULE DELETED] Markov rule #${id} (${out.rule.current_function} -> ${out.rule.allowed_next_function}) removed by ${caller}.`,
+    verification_latency_ms: 0.6,
+    event_type: 'POLICY_UPDATED'
+  });
+  return res.json({ success: true, rule: out.rule });
 });
 
 // 10. AI Threat Sentinel Routes
@@ -1358,6 +1781,13 @@ rootRouter.post('/auth/mfa/totp/import', authenticateMiddleware, authController.
 rootRouter.post('/auth/mfa/totp/remove', authenticateMiddleware, authController.removeTotpFactor);
 rootRouter.post('/auth/mfa/recovery/regenerate', authenticateMiddleware, authController.regenerateRecoveryCodes);
 rootRouter.post('/auth/mfa/recovery/notify-admin', authenticateMiddleware, authController.notifyAdminRecovery);
+rootRouter.all('/auth/mfa/recovery/notify-admin', (req: Request, res: Response) => {
+  return res.status(405).json({
+    success: false,
+    errorCode: 'METHOD_NOT_ALLOWED',
+    error: `Method ${req.method} is not allowed on /api/auth/mfa/recovery/notify-admin. Use POST.`
+  });
+});
 rootRouter.post('/auth/email/verify-ownership', authController.verifyEmailOwnership);
 rootRouter.get('/auth/email/verify-ownership', authController.verifyEmailOwnership);
 rootRouter.get('/auth/email/status', authenticateMiddleware, authController.getMyEmailStatus);
@@ -1365,6 +1795,7 @@ rootRouter.post('/auth/email/change-request', authenticateMiddleware, authContro
 rootRouter.post('/auth/email/request-monthly-renewal', authenticateMiddleware, authController.requestMonthlyEmailRenewal);
 rootRouter.post('/auth/email/resend-verification', authenticateMiddleware, authController.resendEmailVerification);
 rootRouter.get('/auth/email/provider-status', authController.getEmailProviderStatus);
+rootRouter.post('/auth/email/connectivity-test', authenticateMiddleware, authController.runSmtpConnectivityTest);
 
 rootRouter.post('/auth/mfa/send-sms', (req: Request, res: Response) => {
   return res.status(501).json({
@@ -1373,8 +1804,45 @@ rootRouter.post('/auth/mfa/send-sms', (req: Request, res: Response) => {
   });
 });
 
+const REGISTERED_OPERATIONAL_ROUTES = new Set([
+  'getdashboardmetrics',
+  'viewsecuritylogs',
+  'viewauditevents',
+  'deployworkercode',
+  'updatesystempolicy',
+  'rotateencryptionkeys',
+  'purgecoldstoragebackups',
+  'simulate-exception'
+]);
+
+function isRegisteredOperationalRoute(routeParam: string | undefined, req: Request): boolean {
+  const clean = typeof routeParam === 'string' ? routeParam.trim().toLowerCase() : '';
+  if (!clean) return false;
+  if (req.headers['x-simulate-fault'] === 'true') return true;
+  if (REGISTERED_OPERATIONAL_ROUTES.has(clean)) return true;
+  if (functionRepository.findBySlug(clean)) return true;
+  try {
+    const row = db
+      .prepare('SELECT id FROM functions WHERE LOWER(slug) = LOWER(?) AND is_active = 1 LIMIT 1')
+      .bind(clean)
+      .first<any>();
+    return Boolean(row);
+  } catch {
+    return false;
+  }
+}
+
 // 13. Operational Serverless Function Endpoints Intercepted by Verification Pipeline
-rootRouter.all('/:route', authenticateMiddleware, async (req: Request, res: Response) => {
+rootRouter.all(
+  '/:route',
+  (req: Request, _res: Response, next: NextFunction) => {
+    if (!isRegisteredOperationalRoute(req.params.route, req)) {
+      return next('route');
+    }
+    return next();
+  },
+  authenticateMiddleware,
+  async (req: Request, res: Response) => {
   const timerStart = req.startTime || performance.now();
   const route = req.params.route;
   const path = `/api/${route}`;
@@ -1475,11 +1943,17 @@ rootRouter.all('/:route', authenticateMiddleware, async (req: Request, res: Resp
   }
 
   if (path === '/api/viewAuditEvents') {
-    const events = auditRepository.getEvents(50);
+    const events = OPS_VIEW_ROLES.has(user.role)
+      ? auditRepository.getEvents(50)
+      : (db
+          .prepare('SELECT * FROM audit_events WHERE LOWER(username) = LOWER(?) ORDER BY id DESC LIMIT 50')
+          .bind(user.username)
+          .all().results as any[]);
     return res.json({
       message: 'High-assurance audit_events entries retrieved with high-resolution latency verification metrics.',
       auditEvents: events,
       systemLogs: events,
+      scopedToCaller: !OPS_VIEW_ROLES.has(user.role),
       metrics: {
         riskScore: verdict.compositeRisk,
         status: 'ALLOWED',
@@ -1491,11 +1965,17 @@ rootRouter.all('/:route', authenticateMiddleware, async (req: Request, res: Resp
   }
 
   if (path === '/api/viewSecurityLogs') {
-    const events = auditRepository.getEvents(50);
+    const events = OPS_VIEW_ROLES.has(user.role)
+      ? auditRepository.getEvents(50)
+      : (db
+          .prepare('SELECT * FROM audit_events WHERE LOWER(username) = LOWER(?) ORDER BY id DESC LIMIT 50')
+          .bind(user.username)
+          .all().results as any[]);
     return res.json({
       message: 'Cryptographic ledger entries retrieved.',
       systemLogs: events,
       auditEvents: events,
+      scopedToCaller: !OPS_VIEW_ROLES.has(user.role),
       metrics: {
         riskScore: verdict.compositeRisk,
         status: 'ALLOWED',
@@ -1598,6 +2078,7 @@ rootRouter.all('/:route', authenticateMiddleware, async (req: Request, res: Resp
 
 // Terminal JSON 404 handler for any unmatched multi-segment /api/* path (never fall through to SPA HTML)
 rootRouter.use((req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
   return res.status(404).json({
     success: false,
     errorCode: 'API_ROUTE_NOT_FOUND',

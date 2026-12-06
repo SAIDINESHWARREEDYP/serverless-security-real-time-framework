@@ -20,17 +20,41 @@ JWT_SECRET=<at_least_32_char_random_hex_secret>
 AUDIT_ANCHOR_KEY=<at_least_32_char_dedicated_anchor_hmac_secret>
 AUDIT_ANCHOR_KEY_ID=anchor-v1
 AUDIT_ANCHOR_PREVIOUS_KEYS=""
+GMAIL_CLIENT_ID=<google_web_oauth_client_id.apps.googleusercontent.com>
+GMAIL_CLIENT_SECRET=<google_web_oauth_client_secret>
+GMAIL_TOKEN_ENCRYPTION_KEY=<exact_64_hex_or_32_byte_base64_key>
+GMAIL_TOKEN_ENCRYPTION_KEY_ID=k1
+GMAIL_TOKEN_ENCRYPTION_PREVIOUS_KEYS=""
+EMAIL_FROM=saidineshreddyp255@gmail.com
+GOOGLE_OAUTH_REDIRECT_URI=https://<your-deployed-host>/api/oauth/gmail/callback
 ```
 
-For Cloudflare Workers (`wrangler`):
+For Cloudflare Workers (`wrangler secret put` — applies identically in **Bash** and **Windows PowerShell**; never store real secrets in `wrangler.jsonc` or `wrangler.admin.jsonc`):
 
 ```bash
-npx wrangler secret put JWT_SECRET
-npx wrangler secret put AUDIT_ANCHOR_KEY
-npx wrangler secret put INITIAL_ADMIN_PASSWORD
+# Public Worker (wrangler.jsonc) — required secrets & runtime config:
+npx wrangler secret put JWT_SECRET --config wrangler.jsonc
+npx wrangler secret put AUDIT_ANCHOR_KEY --config wrangler.jsonc
+npx wrangler secret put GMAIL_CLIENT_ID --config wrangler.jsonc
+npx wrangler secret put GMAIL_CLIENT_SECRET --config wrangler.jsonc
+npx wrangler secret put GMAIL_TOKEN_ENCRYPTION_KEY --config wrangler.jsonc
+npx wrangler secret put EMAIL_FROM --config wrangler.jsonc
+npx wrangler secret put GOOGLE_OAUTH_REDIRECT_URI --config wrangler.jsonc
+
+# Optional Public Worker secrets (only enable features you use):
+# npx wrangler secret put GEMINI_API_KEY --config wrangler.jsonc
+# npx wrangler secret put INITIAL_ADMIN_PASSWORD --config wrangler.jsonc
+# npx wrangler secret put ADMIN_LOGIN_SECRET --config wrangler.jsonc
+
+# Admin Worker (wrangler.admin.jsonc) — least-privilege isolation:
+# Uses DB + ADMIN_SESSION_DO bindings only; requires ZERO JWT/HMAC/Gmail secrets.
+# Only set CF_ACCESS_TEST_SECRET / CF_ACCESS_JWKS_JSON if Access perimeter verification is enabled:
+# npx wrangler secret put CF_ACCESS_TEST_SECRET --config wrangler.admin.jsonc
 ```
 
-Never commit plaintext secrets or expose `JWT_SECRET` / `AUDIT_ANCHOR_KEY` to client bundles or logs.
+*(Note: Non-secret config values `GMAIL_CLIENT_ID`, `EMAIL_FROM`, and `GOOGLE_OAUTH_REDIRECT_URI` may alternatively be placed in Worker runtime config, while `JWT_SECRET`, `AUDIT_ANCHOR_KEY`, `GMAIL_CLIENT_SECRET`, and `GMAIL_TOKEN_ENCRYPTION_KEY` must always be stored via `wrangler secret put`.)*
+
+Never commit plaintext secrets or expose `JWT_SECRET`, `AUDIT_ANCHOR_KEY`, `GMAIL_CLIENT_SECRET`, or `GMAIL_TOKEN_ENCRYPTION_KEY` to client bundles or logs. In production (`NODE_ENV=production` / `ENVIRONMENT=production`), destructive endpoints (`/api/system/reset`, `/api/system/clearLogs`, `/api/v1/audit/clear`) are locked fail-closed with HTTP `403`.
 
 ---
 
@@ -46,24 +70,43 @@ npm start
 
 ## 4. Cloudflare Workers & Remote D1 Deployment Verification
 
-Apply **all** D1 migrations in strict numerical order before serving traffic:
+Apply **all** D1 migrations (`0001` through `0011`) in strict numerical order before serving traffic:
 
+**Bash (Linux/macOS/Git Bash):**
 ```bash
-# 1. Authenticate & create remote D1 database
+# 1. Authenticate & inspect or create remote D1 database (serverless-security-d1)
 npx wrangler login
-npx wrangler d1 create serverless-security-db
+npx wrangler d1 info serverless-security-d1
+# First-time setup only:
+# npx wrangler d1 create serverless-security-d1
 
-# 2. Apply migrations 0001 through 0004 cleanly to remote D1
-npx wrangler d1 execute serverless-security-db --remote --file=./migrations/0001_initial_schema.sql
-npx wrangler d1 execute serverless-security-db --remote --file=./migrations/0002_normalized_d1_schema.sql
-npx wrangler d1 execute serverless-security-db --remote --file=./migrations/0003_secure_auth_and_persistence.sql
-npx wrangler d1 execute serverless-security-db --remote --file=./migrations/0004_mfa_enrollment_status.sql
+# 2. Replace placeholder database_id (703e0f39-d179-43c1-9c95-2ba30aef99c4) in BOTH
+#    wrangler.jsonc and wrangler.admin.jsonc with your real D1 UUID, then verify readiness:
+bash scripts/deployment/cloudflare-check.sh
 
-# 3. Verify applied schema migrations & tables on remote D1
-npx wrangler d1 execute serverless-security-db --remote --command="SELECT version, applied_at FROM schema_migrations ORDER BY version ASC;"
+# 3. Export timestamped remote D1 SQL backup + SHA-256 verification (stops before applying migrations):
+bash scripts/deployment/backup.sh
 
-# 4. Deploy Worker bundle
-npx wrangler deploy
+# 4. Controlled 15-step deploy (bound approvals + Admin Worker first + Public Worker second):
+#    Requires typing exact phrase: I APPROVE PRODUCTION DEPLOYMENT
+npm run deploy:final
+```
+
+**Windows PowerShell:**
+```powershell
+npx wrangler login
+npx wrangler d1 info serverless-security-d1
+pwsh -File scripts/deployment/cloudflare-check.ps1
+pwsh -File scripts/deployment/backup.ps1
+npm run deploy:final
+```
+
+Or step-by-step manual D1 inspection & Admin-first deployment (Bash or PowerShell):
+```bash
+npx wrangler d1 migrations apply serverless-security-d1 --remote
+npx wrangler d1 execute serverless-security-d1 --remote --command="SELECT version, applied_at FROM schema_migrations ORDER BY version ASC;"
+npx wrangler deploy --config wrangler.admin.jsonc
+npx wrangler deploy --config wrangler.jsonc
 ```
 
 ---

@@ -41,7 +41,7 @@ async function main() {
   console.log(`\n=== Remote Cloudflare Worker & D1 Verification: ${baseUrl} ===\n`);
 
   // 1. Fail-closed checks without token
-  for (const path of ['/api/v1/audit/verify-chain', '/api/v1/ai/inspect-payload']) {
+  for (const path of ['/api/system/overview', '/api/v1/analytics/overview', '/api/v1/audit/verify-chain', '/api/v1/ai/inspect-payload']) {
     const method = path.includes('inspect') ? 'POST' : 'GET';
     const res = await fetch(`${baseUrl}${path}`, {
       method,
@@ -120,8 +120,10 @@ async function main() {
   const invokeData: any = await invokeRes.json();
   assert.strictEqual(invokeRes.status, 200, `Invoke failed: ${invokeData?.error || invokeRes.status}`);
 
-  // Fetch overview in a fresh request to confirm persistence in remote D1
-  const overviewRes = await fetch(`${baseUrl}/api/system/overview`);
+  // Fetch overview in an authenticated request to confirm persistence in remote D1
+  const overviewRes = await fetch(`${baseUrl}/api/system/overview`, {
+    headers: { Authorization: `Bearer ${token}` }
+  });
   const overviewData: any = await overviewRes.json();
   assert.strictEqual(overviewRes.status, 200);
   assert.ok(Array.isArray(overviewData.logs) && overviewData.logs.length > 0, 'Expected persisted audit logs in overview');

@@ -14,4 +14,7 @@ firebase-applet-config.json
 *.key
 *service-account*.json
 reports/*.log
-
+reports/*.sql
+backups/
+.deployment-state.local.json
+.env.local.tmp

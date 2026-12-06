@@ -8,24 +8,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { PersistentSecurityDatabase, splitSqlStatements, db as prodDb } from '../server/db.ts';
-import { authService } from '../server/services/auth.service.ts';
-import { userRepository } from '../server/repositories/user.repository.ts';
-import { sessionRepository } from '../server/repositories/session.repository.ts';
 import { generateTotpToken } from '../src/utils/mfa.ts';
-import { base64UrlEncode, hashPassword, verifyJwt } from '../server/utils/crypto.ts';
-import { CONFIG } from '../server/config/env.ts';
-import worker from '../src/worker.ts';
 
-function signCustomHmacJwt(header: Record<string, any>, payload: Record<string, any>, secret: string): string {
-  const h = base64UrlEncode(JSON.stringify(header));
-  const p = base64UrlEncode(JSON.stringify(payload));
-  const signingInput = `${h}.${p}`;
-  const sig = base64UrlEncode(crypto.createHmac('sha256', secret).update(signingInput).digest());
-  return `${signingInput}.${sig}`;
-}
+const tmpIsolatedExpressDbPath = `/tmp/test_mig_prod_iso_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.sqlite`;
+process.env.SECURITY_DB_PATH = tmpIsolatedExpressDbPath;
 
-function createAsyncD1Adapter(sqliteDb: PersistentSecurityDatabase) {
+function createAsyncD1Adapter(sqliteDb: any) {
   return {
     prepare(sql: string) {
       let params: any[] = [];
@@ -35,10 +23,10 @@ function createAsyncD1Adapter(sqliteDb: PersistentSecurityDatabase) {
           return boundStmt;
         },
         async first<T = any>(colName?: string): Promise<T | null> {
-          return sqliteDb.prepare(sql).bind(...params).first<T>(colName);
+          return sqliteDb.prepare(sql).bind(...params).first(colName) as T | null;
         },
         async all<T = any>(): Promise<{ results: T[]; success: boolean }> {
-          return sqliteDb.prepare(sql).bind(...params).all<T>();
+          return sqliteDb.prepare(sql).bind(...params).all() as { results: T[]; success: boolean };
         },
         async run(): Promise<{ success: boolean; meta: { changes: number; last_row_id: number | bigint }; changes: number }> {
           const res = sqliteDb.prepare(sql).bind(...params).run();
@@ -69,6 +57,22 @@ function getTablesAndIndexes(sqlitePath: string) {
 
 async function runTests() {
   console.log('\n=== RUNNING MIGRATION, RECOVERY-CODE MFA, STRICT JWT & WORKER HARDENING TESTS ===\n');
+
+  const { PersistentSecurityDatabase, splitSqlStatements, db: isolatedDb } = await import('../server/db.ts');
+  const { authService } = await import('../server/services/auth.service.ts');
+  const { userRepository } = await import('../server/repositories/user.repository.ts');
+  const { sessionRepository } = await import('../server/repositories/session.repository.ts');
+  const { base64UrlEncode, hashPassword, verifyJwt } = await import('../server/utils/crypto.ts');
+  const { CONFIG } = await import('../server/config/env.ts');
+  const worker = (await import('../src/worker.ts')).default;
+
+  function signCustomHmacJwt(header: Record<string, any>, payload: Record<string, any>, secret: string): string {
+    const h = base64UrlEncode(JSON.stringify(header));
+    const p = base64UrlEncode(JSON.stringify(payload));
+    const signingInput = `${h}.${p}`;
+    const sig = base64UrlEncode(crypto.createHmac('sha256', secret).update(signingInput).digest());
+    return `${signingInput}.${sig}`;
+  }
 
   const tmpCleanPath = `/tmp/test_migration_clean_${Date.now()}.sqlite`;
   const tmpLegacyPath = `/tmp/test_migration_legacy_${Date.now()}.sqlite`;
@@ -123,7 +127,7 @@ async function runTests() {
       }
       assert.ok(cleanInspect.indexes.has('idx_mfa_challenges_token'), 'Missing idx_mfa_challenges_token');
       assert.ok(cleanInspect.indexes.has('idx_mfa_challenges_user'), 'Missing idx_mfa_challenges_user');
-      assert.strictEqual(cleanInspect.migrations.length, 10, 'Expected 10 applied migrations in clean DB');
+      assert.strictEqual(cleanInspect.migrations.length, 12, 'Expected 12 applied migrations in clean DB');
       assert.ok(cleanInspect.migrations.includes('0004_mfa_enrollment_status.sql'), 'Expected 0004_mfa_enrollment_status.sql');
       assert.ok(cleanInspect.migrations.includes('0005_individual_email_mfa.sql'), 'Expected 0005_individual_email_mfa.sql');
       assert.ok(cleanInspect.migrations.includes('0006_recovery_codes_ttl.sql'), 'Expected 0006_recovery_codes_ttl.sql');
@@ -131,6 +135,13 @@ async function runTests() {
       assert.ok(cleanInspect.migrations.includes('0008_admin_security_layer.sql'), 'Expected 0008_admin_security_layer.sql');
       assert.ok(cleanInspect.migrations.includes('0009_hardening_service_binding_21d_totp.sql'), 'Expected 0009_hardening_service_binding_21d_totp.sql');
       assert.ok(cleanInspect.migrations.includes('0010_gmail_oauth_sender.sql'), 'Expected 0010_gmail_oauth_sender.sql');
+      assert.ok(cleanInspect.migrations.includes('0011_gmail_oauth_browser_binding.sql'), 'Expected 0011_gmail_oauth_browser_binding.sql');
+      assert.ok(cleanInspect.migrations.includes('0012_markov_rule_active.sql'), 'Expected 0012_markov_rule_active.sql');
+      assert.ok(cleanInspect.indexes.has('idx_function_rules_active'), 'Missing idx_function_rules_active');
+      const ruleColsClean = (cleanInspect.raw.prepare('PRAGMA table_info(function_rules)').all() as { name: string }[]).map((c) => c.name);
+      assert.ok(ruleColsClean.includes('active'), 'function_rules table must include active column');
+      const oauthStateCols = (cleanInspect.raw.prepare('PRAGMA table_info(gmail_oauth_states)').all() as { name: string }[]).map((c) => c.name);
+      assert.ok(oauthStateCols.includes('browser_binding_hash'), 'gmail_oauth_states must include browser_binding_hash column');
       for (const secTbl of [
         'admin_perimeter_config',
         'admin_do_sessions',
@@ -194,7 +205,8 @@ async function runTests() {
       assert.ok(upgradedInspect.tables.has('admin_do_sessions'), 'Upgraded DB must contain admin_do_sessions');
       assert.ok(upgradedInspect.tables.has('admin_secret_rate_limits'), 'Upgraded DB must contain admin_secret_rate_limits');
       assert.ok(upgradedInspect.indexes.has('idx_mfa_challenges_token'), 'Upgraded DB must contain idx_mfa_challenges_token');
-      assert.strictEqual(upgradedInspect.migrations.length, 10, 'Repeated initialization must keep exactly 10 migration entries');
+      assert.strictEqual(upgradedInspect.migrations.length, 12, 'Repeated initialization must keep exactly 12 migration entries');
+      assert.ok(upgradedInspect.migrations.includes('0012_markov_rule_active.sql'), 'Upgraded DB must include 0012_markov_rule_active.sql');
       const preservedUser = upgradedInspect.raw.prepare('SELECT password_hash, status, mfa_enrolled FROM users WHERE id = ?').get('usr_legacy_custom') as any;
       assert.strictEqual(preservedUser?.password_hash, 'custom_legacy_hash_keep_me', 'Existing custom user hash must not be overwritten');
       assert.strictEqual(Number(preservedUser?.mfa_enrolled), 0, 'Unverified legacy user must default to mfa_enrolled = 0');
@@ -338,14 +350,14 @@ async function runTests() {
       assert.strictEqual(bad.success, false);
       assert.strictEqual(bad.attemptsLeft, Math.max(0, 5 - i));
     }
-    const lockRow = prodDb.prepare('SELECT consumed, attempts FROM mfa_challenges WHERE id = ?').bind(lockLogin.mfaChallengeId).first<any>();
+    const lockRow = isolatedDb.prepare('SELECT consumed, attempts FROM mfa_challenges WHERE id = ?').bind(lockLogin.mfaChallengeId).first<any>();
     assert.strictEqual(Number(lockRow.consumed), 1, 'Test RC-6: Exhausted recovery attempts lock out challenge');
     assert.strictEqual(Number(lockRow.attempts), 5);
 
     // Test RC-5: Expired mfaChallengeId rejected
     const expLogin = await authService.login({ username: testUname, password: testPwd, ipAddress: '127.0.0.13' });
     tempChallengeIds.push(expLogin.mfaChallengeId!);
-    prodDb.prepare('UPDATE mfa_challenges SET expires_at = ? WHERE id = ?').bind(new Date(Date.now() - 60_000).toISOString(), expLogin.mfaChallengeId).run();
+    isolatedDb.prepare('UPDATE mfa_challenges SET expires_at = ? WHERE id = ?').bind(new Date(Date.now() - 60_000).toISOString(), expLogin.mfaChallengeId).run();
     const expiredRes = await authService.verifyMfa({
       mfaChallengeId: expLogin.mfaChallengeId!,
       code: recoveryEnrollOut.backupCodes![2],
@@ -395,7 +407,7 @@ async function runTests() {
     assert.strictEqual(resetUser?.mfa_enrolled, false);
     const revokedPriorSession = sessionRepository.findByToken(priorToken);
     assert.strictEqual(revokedPriorSession?.status, 'revoked', 'Test RC-10: Admin MFA reset must revoke active sessions');
-    const resetAuditLogged = prodDb
+    const resetAuditLogged = isolatedDb
       .prepare("SELECT * FROM audit_events WHERE username = ? AND event_type = 'MFA_ENROLLMENT_RESET' AND requested_function LIKE ? ORDER BY id DESC LIMIT 1")
       .bind('secops_admin', `%${testUname}%`)
       .first<any>();
@@ -434,7 +446,7 @@ async function runTests() {
     const validWorkerJwt = signCustomHmacJwt({ alg: 'HS256', typ: 'JWT' }, validClaimsBase, workerEnv.JWT_SECRET);
     const failClosedChecks = [
       worker.fetch(new Request('http://localhost:3000/api/health'), noDbEnv, ctx),
-      worker.fetch(new Request('http://localhost:3000/api/system/overview'), noDbEnv, ctx),
+      worker.fetch(new Request('http://localhost:3000/api/system/overview', { headers: { Authorization: `Bearer ${validWorkerJwt}` } }), noDbEnv, ctx),
       worker.fetch(new Request('http://localhost:3000/api/auth/status?username=secops_admin'), noDbEnv, ctx),
       worker.fetch(new Request('http://localhost:3000/api/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'x', password: 'StrongPassword_123!' }) }), noDbEnv, ctx),
       worker.fetch(new Request('http://localhost:3000/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'secops_admin', password: workerAdminPwd }) }), noDbEnv, ctx),
@@ -449,6 +461,8 @@ async function runTests() {
     }
     const unauthIncNoDb = await worker.fetch(new Request('http://localhost:3000/api/incidents'), noDbEnv, ctx);
     assert.strictEqual(unauthIncNoDb.status, 401);
+    const unauthOvNoDb = await worker.fetch(new Request('http://localhost:3000/api/system/overview'), noDbEnv, ctx);
+    assert.strictEqual(unauthOvNoDb.status, 401);
 
     // Health healthy check
     const healthOk = await worker.fetch(new Request('http://localhost:3000/api/health'), workerEnv, ctx);
@@ -779,31 +793,102 @@ async function runTests() {
     const auditRows = workerMemDb.getAllLogs();
     const chainedEvents = auditRows.filter((r) => typeof r.integrity_hash === 'string' && r.integrity_hash.length === 64);
     assert.ok(chainedEvents.length >= 2, 'Worker verification events must be SHA-256 hash-chained in D1 audit_events');
-    console.log('✔ PASS 6: Cloudflare Worker fail-closed 503s, strict JWT, recovery-code CAS concurrency, MFA reset, PII stripping & 15-step verification passed');
+
+    // 6h. Pre-0012 Worker non-DDL compatibility: runtime code must NOT execute ALTER TABLE or race with 0012_markov_rule_active.sql
+    const pre0012Db = new DatabaseSync(':memory:');
+    try {
+      for (const migFile of fs.readdirSync(path.resolve(process.cwd(), 'migrations')).filter((f) => /^\d+.*\.sql$/i.test(f) && !f.startsWith('0012_')).sort()) {
+        const sql = fs.readFileSync(path.resolve(process.cwd(), 'migrations', migFile), 'utf-8');
+        for (const stmt of splitSqlStatements(sql)) {
+          if (!/^PRAGMA\s+foreign_keys\s*=/i.test(stmt)) {
+            pre0012Db.exec(stmt);
+          }
+        }
+      }
+      pre0012Db.prepare(
+        "INSERT INTO active_sessions (id, token, username, role, revocation_epoch, created_at, expires_at, revoked) VALUES ('pre12_sess', ?, 'secops_admin', 'Admin', 1, datetime('now'), datetime('now', '+1 hour'), 0)"
+      ).run(adminJwt2);
+      const pre0012Env = { ...workerEnv, DB: createAsyncD1Adapter({
+        prepare(sql: string) {
+          const stmt = pre0012Db.prepare(sql);
+          let args: any[] = [];
+          return {
+            bind(...a: any[]) { args = a; return this; },
+            first(col?: string) { const row = stmt.get(...args) as any; return col ? row?.[col] : row; },
+            all() { return { results: stmt.all(...args), success: true }; },
+            run() { const r = stmt.run(...args); return { success: true, changes: Number(r.changes), lastRowId: r.lastInsertRowid }; }
+          };
+        }
+      })};
+
+      const pre12Get = await worker.fetch(new Request('http://localhost:3000/api/system/rules', { headers: { Authorization: `Bearer ${adminJwt2}` } }), pre0012Env, ctx);
+      assert.strictEqual(pre12Get.status, 200);
+      const pre12PostActive = await worker.fetch(
+        new Request('http://localhost:3000/api/system/rules', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminJwt2}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ current_function: 'preMigFnA', allowed_next_function: 'preMigFnB', active: true })
+        }),
+        pre0012Env,
+        ctx
+      );
+      assert.strictEqual(pre12PostActive.status, 201);
+      const pre12RuleId = Number(((await pre12PostActive.json()) as any).rule?.id);
+
+      const pre12PostInactive = await worker.fetch(
+        new Request('http://localhost:3000/api/system/rules', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${adminJwt2}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ current_function: 'preMigFnC', allowed_next_function: 'preMigFnD', active: false })
+        }),
+        pre0012Env,
+        ctx
+      );
+      assert.strictEqual(pre12PostInactive.status, 503);
+      assert.strictEqual(((await pre12PostInactive.json()) as any).errorCode, 'D1_MIGRATION_0012_REQUIRED');
+
+      const pre12Patch = await worker.fetch(
+        new Request(`http://localhost:3000/api/system/rules/${pre12RuleId}`, {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${adminJwt2}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ active: false })
+        }),
+        pre0012Env,
+        ctx
+      );
+      assert.strictEqual(pre12Patch.status, 503);
+      assert.strictEqual(((await pre12Patch.json()) as any).errorCode, 'D1_MIGRATION_0012_REQUIRED');
+
+      const pre12Cols = (pre0012Db.prepare('PRAGMA table_info(function_rules)').all() as { name: string }[]).map((c) => c.name);
+      assert.strictEqual(pre12Cols.includes('active'), false, 'Pre-0012 Worker traffic must NOT add active column via runtime ALTER TABLE');
+
+      // Apply raw 0012_markov_rule_active.sql cleanly once (matching Wrangler remote D1 runner)
+      pre0012Db.exec(fs.readFileSync(path.resolve(process.cwd(), 'migrations/0012_markov_rule_active.sql'), 'utf-8'));
+      const post12Patch = await worker.fetch(
+        new Request(`http://localhost:3000/api/system/rules/${pre12RuleId}`, {
+          method: 'PATCH',
+          headers: { Authorization: `Bearer ${adminJwt2}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ active: false })
+        }),
+        pre0012Env,
+        ctx
+      );
+      assert.strictEqual(post12Patch.status, 200);
+      assert.strictEqual(((await post12Patch.json()) as any).rule?.active, false);
+    } finally {
+      pre0012Db.close();
+    }
+    console.log('✔ PASS 6: Cloudflare Worker fail-closed 503s, strict JWT, recovery-code CAS concurrency, MFA reset, PII stripping, pre-0012 non-DDL safety & 15-step verification passed');
 
     console.log('\nALL MIGRATION, RECOVERY-CODE MFA, STRICT JWT & WORKER HARDENING TESTS PASSED (6/6)\n');
   } finally {
-    for (const cid of tempChallengeIds) {
-      try {
-        prodDb.prepare('DELETE FROM mfa_challenges WHERE id = ?').bind(cid).run();
-      } catch { /* ignore */ }
-    }
-    for (const uname of cleanupUsernames) {
-      try {
-        prodDb.prepare('DELETE FROM active_sessions WHERE username = ?').bind(uname).run();
-        prodDb.prepare('DELETE FROM audit_events WHERE username = ? OR requested_function LIKE ?').bind(uname, `%${uname}%`).run();
-      } catch { /* ignore */ }
-    }
-    for (const uid of cleanupUserIds) {
-      try {
-        prodDb.prepare('DELETE FROM sessions WHERE user_id = ?').bind(uid).run();
-        prodDb.prepare('DELETE FROM users WHERE id = ?').bind(uid).run();
-      } catch { /* ignore */ }
-    }
-    for (const f of [tmpCleanPath, tmpLegacyPath]) {
-      try {
-        if (fs.existsSync(f)) fs.unlinkSync(f);
-      } catch { /* ignore */ }
+    try { isolatedDb.close(); } catch { /* ignore */ }
+    for (const f of [tmpCleanPath, tmpLegacyPath, tmpIsolatedExpressDbPath]) {
+      for (const ext of ['', '-wal', '-shm']) {
+        try {
+          if (fs.existsSync(`${f}${ext}`)) fs.unlinkSync(`${f}${ext}`);
+        } catch { /* ignore */ }
+      }
     }
   }
 }

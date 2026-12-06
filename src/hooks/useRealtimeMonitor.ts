@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { SecurityAuditLog } from '../types.ts';
+import { getActiveAuthToken, getAuthRequestHeaders } from '../utils/authTokenStore.ts';
 
 export type RealtimeConnectionStatus = 'LIVE_STREAMING' | 'POLLING_FALLBACK' | 'RECONNECTING';
 
@@ -230,9 +231,13 @@ export function useRealtimeMonitor(options: RealtimeMonitorOptions = {}) {
 
       const poll = async () => {
         try {
+          const activeToken = getActiveAuthToken();
+          const authHeaders = getAuthRequestHeaders({ Accept: 'application/json' });
           const [healthRes, overviewRes] = await Promise.all([
             fetch('/api/system/health').catch(() => null),
-            fetch('/api/system/overview').catch(() => null)
+            activeToken
+              ? fetch('/api/system/overview', { headers: authHeaders }).catch(() => null)
+              : Promise.resolve(null)
           ]);
 
           if (healthRes && healthRes.ok) {
@@ -242,23 +247,35 @@ export function useRealtimeMonitor(options: RealtimeMonitorOptions = {}) {
             }
           }
 
+          let logs: SecurityAuditLog[] = [];
           if (overviewRes && overviewRes.ok && !isCancelled) {
             const ovData = await overviewRes.json();
-            const logs: SecurityAuditLog[] = Array.isArray(ovData?.logs) ? ovData.logs : [];
-            if (logs.length > 0) {
-              const sortedAsc = [...logs].sort((a, b) => a.id - b.id);
-              if (highestSeenLogIdRef.current === 0 && !connectedBaselineReceivedRef.current) {
-                highestSeenLogIdRef.current = sortedAsc[sortedAsc.length - 1].id;
-                connectedBaselineReceivedRef.current = true;
-              } else {
-                for (const item of sortedAsc) {
-                  if (item.id > highestSeenLogIdRef.current) {
-                    processIncomingEvent({
-                      type: 'NEW_INVOCATION',
-                      data: item,
-                      timestamp: item.timestamp
-                    });
-                  }
+            logs = Array.isArray(ovData?.logs) ? ovData.logs : [];
+          } else if (overviewRes && overviewRes.status === 403 && activeToken && !isCancelled) {
+            const scopedRes = await fetch('/api/v1/audit/logs?limit=25', { headers: authHeaders }).catch(() => null);
+            if (scopedRes && scopedRes.ok) {
+              const scopedData = await scopedRes.json();
+              logs = Array.isArray(scopedData?.events)
+                ? scopedData.events
+                : Array.isArray(scopedData?.logs)
+                ? scopedData.logs
+                : [];
+            }
+          }
+
+          if (logs.length > 0 && !isCancelled) {
+            const sortedAsc = [...logs].sort((a, b) => a.id - b.id);
+            if (highestSeenLogIdRef.current === 0 && !connectedBaselineReceivedRef.current) {
+              highestSeenLogIdRef.current = sortedAsc[sortedAsc.length - 1].id;
+              connectedBaselineReceivedRef.current = true;
+            } else {
+              for (const item of sortedAsc) {
+                if (item.id > highestSeenLogIdRef.current) {
+                  processIncomingEvent({
+                    type: 'NEW_INVOCATION',
+                    data: item,
+                    timestamp: item.timestamp
+                  });
                 }
               }
             }

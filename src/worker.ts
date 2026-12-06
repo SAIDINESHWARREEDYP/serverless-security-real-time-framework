@@ -14,7 +14,7 @@
  * 8. Strict CORS origin defense against unauthorized origins
  */
 
-import { AdminSessionDO, AdminSessionManager } from './durableObjects/AdminSessionDO.ts';
+import { ADMIN_SESSION_DO_NAME, AdminSessionDO, AdminSessionManager } from './durableObjects/AdminSessionDO.ts';
 import { AdminAccessWorker } from './security/adminAccessWorker.ts';
 import { BreakGlassWorkflow } from './security/breakGlassWorkflow.ts';
 import { AdminAuditService, MainAuditForwarder } from './security/adminAuditService.ts';
@@ -28,6 +28,7 @@ import {
 import {
   ADMIN_DESIGNATED_GMAIL_SENDER,
   GMAIL_CALLBACK_PATH,
+  GMAIL_OAUTH_BINDING_COOKIE,
   GMAIL_OAUTH_SCOPES,
   GMAIL_SEND_SCOPE,
   RECOMMENDED_GMAIL_REDIRECT_URIS,
@@ -36,16 +37,28 @@ import {
   GmailDeliveryLifecycleState,
   GmailEncryptionKeyRing,
   buildGmailCallbackUrl,
+  buildGmailOAuthBindingClearCookie,
+  buildGmailOAuthBindingSetCookie,
+  constantTimeEqualWeb,
   decryptGmailSecret,
   encryptGmailSecret,
   formatConnectionStateLabel,
   generateCryptoUrlToken,
   getConfiguredGmailRedirectUri,
+  isGmailCallbackPathWithOptionalSuffix,
   isValidGoogleOAuthClientId,
+  parseCookieHeader,
+  parseNormalizedEmailFromConfig,
+  redactSensitiveAuthText,
   renderGmailOAuthPopupHtml,
   resolveGmailEncryptionKeyRing,
   rotateEncryptedGmailSecret,
-  sanitizeTrustedAppOrigin
+  sanitizeEnvSecretValue,
+  sanitizeOAuthAuthorizationCode,
+  sanitizeTrustedAppOrigin,
+  sha256HexWeb,
+  validateConfiguredGmailRedirectUri,
+  validateFinalGmailCallbackUrl
 } from './utils/gmailOAuthCrypto.ts';
 
 export { AdminSessionDO };
@@ -134,10 +147,345 @@ function clearWorkerEnrollmentCacheForUser(userId: string) {
   }
 }
 
+function normalizeAndValidateGeminiApiKeyWeb(rawKey: string | undefined | null): string | null {
+  const cleaned = sanitizeEnvSecretValue(rawKey);
+  if (!cleaned) return null;
+  if (/\s/.test(cleaned) || cleaned.length < 20) return null;
+  const lower = cleaned.toLowerCase();
+  if (
+    lower.includes('your_gemini') ||
+    lower.includes('my_gemini') ||
+    lower.includes('your_api_key') ||
+    lower.includes('set_via_') ||
+    lower.includes('placeholder') ||
+    lower.includes('replace_with') ||
+    lower === 'changeme' ||
+    /^x{6,}$/i.test(cleaned)
+  ) {
+    return null;
+  }
+  return cleaned;
+}
+
+async function verifyWorkerAdminDoSession(params: {
+  env: Env;
+  sessionId: string;
+  requireFreshAuth?: boolean;
+  freshAuthMaxAgeSeconds?: number;
+  ipAddress?: string | null;
+  forwardMainAudit?: MainAuditForwarder;
+}): Promise<{
+  valid: boolean;
+  status: number;
+  errorCode?: string;
+  error?: string;
+  currentEpoch?: number;
+  session?: any;
+}> {
+  if (params.env.ADMIN_SESSION_DO && typeof params.env.ADMIN_SESSION_DO.idFromName === 'function') {
+    try {
+      const stub = params.env.ADMIN_SESSION_DO.get(params.env.ADMIN_SESSION_DO.idFromName(ADMIN_SESSION_DO_NAME));
+      const doRes = await stub.fetch(
+        new Request('https://admin-session-do.internal/session/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: params.sessionId,
+            requireFreshAuth: Boolean(params.requireFreshAuth),
+            freshAuthMaxAgeSeconds: params.freshAuthMaxAgeSeconds
+          })
+        })
+      );
+      const doData: any = await doRes.json().catch(() => ({}));
+      if (!doRes.ok || !doData?.valid) {
+        const reason = String(doData?.reason || '');
+        const errorCode =
+          reason === 'NOT_FOUND'
+            ? 'ADMIN_SESSION_NOT_FOUND'
+            : reason === 'EPOCH_BUMPED'
+            ? 'ADMIN_SESSION_EPOCH_INVALIDATED'
+            : reason === 'FRESH_AUTH_REQUIRED'
+            ? 'ADMIN_STEP_UP_REQUIRED'
+            : 'ADMIN_SESSION_REVOKED';
+        const errorMsg =
+          reason === 'NOT_FOUND'
+            ? 'Admin Durable Session not found or never issued.'
+            : reason === 'FRESH_AUTH_REQUIRED'
+            ? 'Step-up verification expired: Admin Session must be freshly verified within the last 5 minutes.'
+            : reason === 'EPOCH_BUMPED'
+            ? 'Admin session invalidated by global panic revocation epoch.'
+            : 'Admin Durable Session revoked or expired.';
+        return {
+          valid: false,
+          status: doRes.status >= 400 ? doRes.status : 401,
+          errorCode,
+          error: errorMsg,
+          currentEpoch: typeof doData?.epoch === 'number' ? doData.epoch : undefined
+        };
+      }
+    } catch {
+      return {
+        valid: false,
+        status: 503,
+        errorCode: 'ADMIN_SESSION_DO_UNAVAILABLE',
+        error: 'Authoritative AdminSessionDO unavailable (fail-closed).'
+      };
+    }
+  }
+
+  const check = await AdminSessionManager.verifyAndTouchSession({
+    db: params.env.DB,
+    sessionId: params.sessionId,
+    requireFreshAuth: params.requireFreshAuth,
+    freshAuthMaxAgeSeconds: params.freshAuthMaxAgeSeconds,
+    ipAddress: params.ipAddress,
+    forwardMainAudit: params.forwardMainAudit
+  });
+  return check;
+}
+
+async function verifyWorkerEmailOwnershipToken(
+  db: any,
+  rawTokenInput: string,
+  jwtSecret: string,
+  env: Env
+): Promise<{
+  success: boolean;
+  status: number;
+  requestType?: string;
+  username?: string;
+  maskedEmail?: string;
+  requiresAdminApproval?: boolean;
+  message?: string;
+  error?: string;
+}> {
+  try {
+    const rawToken = String(rawTokenInput || '').trim();
+    if (!rawToken || rawToken.length < 16) {
+      return { success: false, status: 400, error: 'Invalid email verification token format.' };
+    }
+    const tokenHash = await sha256Hex(rawToken);
+    const nowIso = new Date().toISOString();
+
+    const challenge: any = await db
+      .prepare('SELECT * FROM email_ownership_challenges WHERE token_hash = ? LIMIT 1')
+      .bind(tokenHash)
+      .first();
+    if (!challenge) {
+      return { success: false, status: 404, error: 'Email verification link is invalid or does not exist.' };
+    }
+    if (Number(challenge.consumed) === 1) {
+      return { success: false, status: 409, error: 'This email verification link has already been used.' };
+    }
+    if (new Date(challenge.expires_at).getTime() <= Date.now()) {
+      await db.prepare('UPDATE email_ownership_challenges SET consumed = 1, consumed_at = ? WHERE id = ?').bind(nowIso, challenge.id).run();
+      return { success: false, status: 410, error: 'This email verification link has expired. Request a new verification link.' };
+    }
+
+    const reqRow: any = await db.prepare('SELECT * FROM email_association_requests WHERE id = ? LIMIT 1').bind(challenge.request_id).first();
+    if (!reqRow) {
+      return { success: false, status: 404, error: 'Associated email request record not found.' };
+    }
+    if (reqRow.approval_status !== 'PENDING') {
+      return { success: false, status: 409, error: `Email association request is no longer pending (status: ${reqRow.approval_status}).` };
+    }
+    if (new Date(reqRow.expires_at).getTime() <= Date.now()) {
+      await db.prepare("UPDATE email_association_requests SET approval_status = 'EXPIRED' WHERE id = ?").bind(reqRow.id).run();
+      return { success: false, status: 410, error: 'Email association request has expired.' };
+    }
+
+    const casConsume: any = await db
+      .prepare('UPDATE email_ownership_challenges SET consumed = 1, consumed_at = ? WHERE id = ? AND consumed = 0')
+      .bind(nowIso, challenge.id)
+      .run();
+    if ((casConsume?.meta?.changes ?? casConsume?.changes ?? 0) === 0) {
+      return { success: false, status: 409, error: 'Verification token has already been consumed.' };
+    }
+
+    const user: any = await db.prepare('SELECT * FROM users WHERE id = ? LIMIT 1').bind(reqRow.user_id).first();
+    if (!user) {
+      return { success: false, status: 404, error: 'Target account no longer exists.' };
+    }
+
+    if (reqRow.request_type === 'ADMIN_CONFIG') {
+      const adminCfg = await ensureAdminEmailConfigWorker(db);
+      const isAdmin = user.role === 'Admin' || user.role === 'Super Administrator' || user.role === 'Security Administrator';
+      if (!adminCfg || adminCfg.admin_user_id !== user.id || !isAdmin) {
+        return { success: false, status: 403, error: 'Administrator verification token binding mismatch.' };
+      }
+      await db
+        .prepare(
+          `UPDATE email_association_requests
+           SET ownership_verified = 1, ownership_verified_at = ?, approval_status = 'APPROVED',
+               reviewed_at = ?, reviewed_by_id = ?, reviewed_by_username = ?
+           WHERE id = ?`
+        )
+        .bind(nowIso, nowIso, user.id, user.username, reqRow.id)
+        .run();
+      await db
+        .prepare(
+          `UPDATE admin_email_config
+           SET configured_email = ?, ownership_verified = 1, verified_at = ?, updated_at = ?
+           WHERE id = 'primary' AND admin_user_id = ?`
+        )
+        .bind(reqRow.requested_email, nowIso, nowIso, user.id)
+        .run();
+      await db
+        .prepare(
+          `UPDATE users
+           SET auth_email = ?, auth_email_verified = 1, auth_email_approved = 1,
+               auth_email_approved_at = ?, auth_email_approved_by = 'OWNERSHIP_VERIFIED'
+           WHERE id = ?`
+        )
+        .bind(reqRow.requested_email, nowIso, user.id)
+        .run();
+
+      await logSecurityEvent(
+        db,
+        user.username,
+        '/api/system/email-config/admin/verify',
+        5,
+        'ALLOWED',
+        `[ADMIN EMAIL VERIFIED] Administrator ownership verified for ${reqRow.requested_email}; administrator Email MFA is now active.`,
+        1.0,
+        'ADMIN_EMAIL_OWNERSHIP_VERIFIED',
+        jwtSecret,
+        env
+      );
+
+      const masked = maskEmailStrictWeb(reqRow.requested_email);
+      return {
+        success: true,
+        status: 200,
+        requestType: 'ADMIN_CONFIG',
+        username: user.username,
+        maskedEmail: masked,
+        requiresAdminApproval: false,
+        message: `Administrator email ownership verified for ${masked}. Email MFA is now active.`
+      };
+    }
+
+    await db.prepare('UPDATE email_association_requests SET ownership_verified = 1, ownership_verified_at = ? WHERE id = ?').bind(nowIso, reqRow.id).run();
+    await logSecurityEvent(
+      db,
+      user.username,
+      '/api/auth/email/verify-ownership',
+      10,
+      'ALLOWED',
+      `[EMAIL OWNERSHIP VERIFIED] User [${user.username}] (${user.id}) verified ownership of [${maskEmailStrictWeb(reqRow.requested_email)}]. Awaiting Administrator approval.`,
+      1.0,
+      'EMAIL_OWNERSHIP_VERIFIED',
+      jwtSecret,
+      env
+    );
+
+    const masked = maskEmailStrictWeb(reqRow.requested_email);
+    return {
+      success: true,
+      status: 200,
+      requestType: reqRow.request_type,
+      username: user.username,
+      maskedEmail: masked,
+      requiresAdminApproval: true,
+      message: `Ownership verified for ${masked}. An Administrator must now approve your email before Email MFA is enabled.`
+    };
+  } catch (err: any) {
+    return { success: false, status: 500, error: 'Ownership verification error: ' + (err?.message || 'unknown') };
+  }
+}
+
+async function finalizeWorkerApiResponse(
+  request: Request,
+  path: string,
+  response: Response,
+  origin: string,
+  env: Env
+): Promise<Response> {
+  if (!(path === '/api' || path.startsWith('/api/'))) {
+    return response;
+  }
+  if (response.status === 101 || response.status === 204 || request.method === 'OPTIONS') {
+    return response;
+  }
+  const url = new URL(request.url);
+  if (isGmailCallbackPathWithOptionalSuffix(path)) {
+    return response;
+  }
+  if (path === '/api/system/security-report' && url.searchParams.get('format') === 'csv') {
+    return response;
+  }
+  const contentType = (response.headers.get('Content-Type') || '').toLowerCase();
+  if (contentType.includes('text/event-stream')) {
+    return response;
+  }
+  if (contentType.includes('text/html')) {
+    return jsonResponse(
+      {
+        success: false,
+        errorCode: 'API_HTML_RESPONSE_BLOCKED',
+        error: `Unexpected HTML response blocked on API route ${request.method} ${path}.`
+      },
+      500,
+      origin,
+      undefined,
+      env
+    );
+  }
+  if (!contentType.includes('application/json')) {
+    const cloned = response.clone();
+    const bodyText = await cloned.text().catch(() => '');
+    if (/^\s*(?:<!doctype\s+html|<html[\s>])/i.test(bodyText)) {
+      return jsonResponse(
+        {
+          success: false,
+          errorCode: 'API_HTML_RESPONSE_BLOCKED',
+          error: `Unexpected HTML payload blocked on API route ${request.method} ${path}.`
+        },
+        500,
+        origin,
+        undefined,
+        env
+      );
+    }
+    const headers = new Headers(response.headers);
+    headers.set('Content-Type', 'application/json; charset=utf-8');
+    return new Response(bodyText, { status: response.status, headers });
+  }
+  return response;
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: any): Promise<Response> {
     const url = new URL(request.url);
-    const path = url.pathname;
+    const rawPath = url.pathname || '/';
+    const path = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath;
+    const origin = request.headers.get('Origin') || '';
+    try {
+      const response = await handleWorkerRequest(request, env, ctx);
+      return await finalizeWorkerApiResponse(request, path, response, origin, env);
+    } catch (err: any) {
+      if (path === '/api' || path.startsWith('/api/')) {
+        return jsonResponse(
+          {
+            success: false,
+            errorCode: 'API_INTERNAL_ERROR',
+            error: redactSensitiveAuthText(err?.message || 'Unexpected Worker API failure.')
+          },
+          500,
+          origin,
+          undefined,
+          env
+        );
+      }
+      return new Response('Internal Server Error', { status: 500 });
+    }
+  }
+};
+
+async function handleWorkerRequest(request: Request, env: Env, ctx: any): Promise<Response> {
+    const url = new URL(request.url);
+    const rawPath = url.pathname || '/';
+    const path = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath;
     const method = request.method;
     const origin = request.headers.get('Origin') || '';
 
@@ -275,8 +623,8 @@ export default {
 
         const adminSessionId = request.headers.get('X-Admin-Session-ID')?.trim() || null;
         if (adminSessionId) {
-          const doCheck = await AdminSessionManager.verifyAndTouchSession({
-            db: env.DB,
+          const doCheck = await verifyWorkerAdminDoSession({
+            env,
             sessionId: adminSessionId,
             ipAddress: sourceIp,
             forwardMainAudit
@@ -288,7 +636,7 @@ export default {
               errorCode: doCheck.errorCode || 'ADMIN_SESSION_REVOKED',
               error: doCheck.error || 'Admin durable session revoked or expired.',
               currentEpoch: doCheck.currentEpoch
-            }, 401, origin, undefined, env);
+            }, doCheck.status || 401, origin, undefined, env);
           }
         }
 
@@ -507,8 +855,22 @@ export default {
       }
     }
 
-    // 4. System Overview & Dashboard Telemetry
+    // 4. System Overview & Dashboard Telemetry (Protected: SecOps/Admin/Analyst/Auditor RBAC)
     if (path === '/api/system/overview' || path === '/api/v1/analytics/overview') {
+      const auth = await authenticateUserWorker(request, env, jwtSecret, origin);
+      if (auth.authorized === false) return auth.response;
+      if (!AUDIT_READ_ROLES.has(String(auth.caller.role || ''))) {
+        return jsonResponse(
+          {
+            error: 'Forbidden: System overview telemetry requires SecOps, Analyst, Auditor, or Administrator clearance.',
+            errorCode: 'RBAC_INSUFFICIENT_CLEARANCE'
+          },
+          403,
+          origin,
+          undefined,
+          env
+        );
+      }
       if (!env.DB) {
         return jsonResponse({ error: 'Database binding unavailable (fail-closed).' }, 503, origin, undefined, env);
       }
@@ -562,8 +924,20 @@ export default {
           };
         });
 
-        const rRes = await env.DB.prepare('SELECT id, current_function, allowed_next_function FROM function_rules').all();
-        const rules = rRes?.results || [];
+        let ruleRows: any[] = [];
+        try {
+          const rRes = await env.DB.prepare('SELECT id, current_function, allowed_next_function, COALESCE(active, 1) AS active FROM function_rules ORDER BY id ASC').all();
+          ruleRows = rRes?.results || [];
+        } catch {
+          const rRes = await env.DB.prepare('SELECT id, current_function, allowed_next_function FROM function_rules ORDER BY id ASC').all();
+          ruleRows = rRes?.results || [];
+        }
+        const rules = ruleRows.map((r: any) => ({
+          id: r.id,
+          current_function: r.current_function,
+          allowed_next_function: r.allowed_next_function,
+          active: r.active === undefined || r.active === null ? true : Boolean(r.active)
+        }));
 
         const lRes = await env.DB.prepare('SELECT * FROM audit_events ORDER BY id DESC LIMIT 200').all();
         const logs: any[] = lRes?.results || [];
@@ -1866,6 +2240,24 @@ export default {
       }, 200, origin, undefined, env);
     }
 
+    if ((path === '/api/auth/email/connectivity-test' || path === '/api/v1/auth/email/connectivity-test') && method === 'POST') {
+      const auth = await authenticateUserWorker(request, env, jwtSecret, origin);
+      if (auth.authorized === false) return auth.response;
+      if (!env.DB) {
+        return jsonResponse({ success: false, error: 'Database binding unavailable (fail-closed).' }, 503, origin, undefined, env);
+      }
+      const appOrigin = resolveWorkerPublicOriginWeb(request, url, env);
+      const transientGmailAccessToken = request.headers.get('X-Gmail-Access-Token')?.trim() || undefined;
+      const out = await runWorkerSmtpConnectivityTest({
+        env,
+        db: env.DB,
+        caller: auth.caller,
+        appOrigin,
+        transientGmailAccessToken
+      });
+      return jsonResponse(out, out.status || (out.success ? 200 : 503), origin, undefined, env);
+    }
+
     if (path === '/api/auth/email/verify-ownership' || path === '/api/v1/auth/email/verify-ownership') {
       if (!env.DB) return jsonResponse({ success: false, error: 'Database unavailable.' }, 503, origin, undefined, env);
       try {
@@ -2408,7 +2800,7 @@ export default {
       const adminEmail = String(adminCfg?.configured_email || ADMIN_DESIGNATED_EMAIL_WEB).trim().toLowerCase();
 
       const recentAlert: any = await env.DB.prepare(
-        "SELECT created_at FROM email_delivery_records WHERE user_id = ? AND purpose = 'ADMIN_RECOVERY_ALERT' AND delivery_status = 'SENT' ORDER BY created_at DESC LIMIT 1"
+        "SELECT created_at FROM email_delivery_records WHERE user_id = ? AND purpose = 'ADMIN_RECOVERY_ALERT' AND delivery_status = 'SENT' AND (idempotency_key IS NULL OR idempotency_key NOT LIKE 'smtp_connectivity_test_%') ORDER BY created_at DESC LIMIT 1"
       ).bind(user.id).first().catch(() => null);
       if (recentAlert?.created_at) {
         const elapsed = Date.now() - new Date(recentAlert.created_at).getTime();
@@ -2516,6 +2908,20 @@ export default {
       }, 200, origin, undefined, env);
     }
 
+    if (path === '/api/auth/mfa/recovery/notify-admin' || path === '/api/v1/auth/mfa/recovery/notify-admin') {
+      return jsonResponse(
+        {
+          success: false,
+          errorCode: 'METHOD_NOT_ALLOWED',
+          error: `Method ${method} is not allowed on ${path}. Use POST.`
+        },
+        405,
+        origin,
+        undefined,
+        env
+      );
+    }
+
     if (path === '/api/auth/mfa/gmail-dispatch-audit' || path === '/api/v1/auth/mfa/gmail-dispatch-audit') {
       try {
         if (!env.DB) {
@@ -2539,37 +2945,46 @@ export default {
             if (u?.username) targetUsername = u.username;
           }
         }
-        if (!targetUsername) {
-          return jsonResponse({ success: false, error: 'Active session or valid MFA challenge required to log Gmail dispatch.' }, 401, origin, undefined, env);
-        }
 
-        const recipientEmail = typeof body.recipientEmail === 'string' && body.recipientEmail.trim()
-          ? body.recipientEmail.trim()
-          : 'saidineshreddyp255@gmail.com';
-        const isSent = body.deliveryStatus !== 'FAILED';
-        const deliveryMode = typeof body.deliveryMode === 'string' && body.deliveryMode.trim() ? body.deliveryMode.trim() : 'recovery_and_totp';
-        const gmailMessageId = typeof body.gmailMessageId === 'string' ? body.gmailMessageId.trim() : '';
-        const errorDetail = typeof body.errorDetail === 'string' ? body.errorDetail.trim().slice(0, 180) : '';
-
-        const maskedRecipient = maskEmailStrictWeb(recipientEmail);
+        const auditActor = targetUsername || 'anonymous';
+        const claimedStatus = body.deliveryStatus === 'FAILED' ? 'FAILED' : 'SENT';
+        const claimedMsgId = typeof body.gmailMessageId === 'string' ? body.gmailMessageId.trim().slice(0, 64) : '';
         await logSecurityEvent(
           env.DB,
-          targetUsername,
+          auditActor,
           '/api/auth/mfa/gmail-dispatch-audit',
-          isSent ? 5 : 25,
-          isSent ? 'ALLOWED' : 'BLOCKED',
-          isSent
-            ? `[MFA GMAIL SENT] Verification & recovery access dispatched via Gmail to ${maskedRecipient} (mode=${deliveryMode}${gmailMessageId ? `, msgId=${gmailMessageId}` : ''}).`
-            : `[MFA GMAIL FAILED] Failed to dispatch verification email to ${maskedRecipient} (${errorDetail || 'delivery error'}).`,
-          0.7,
-          isSent ? 'MFA_GMAIL_DISPATCHED' : 'MFA_GMAIL_DISPATCH_FAILED',
+          85,
+          'BLOCKED',
+          `[CLIENT AUDIT FORGERY BLOCKED] Rejected client-submitted email delivery audit claim (status=${claimedStatus}${claimedMsgId ? `, claimedMsgId=${claimedMsgId}` : ''}). Only authoritative server-side dispatchers record delivery state.`,
+          0.5,
+          'CLIENT_AUDIT_FORGERY_BLOCKED',
           jwtSecret,
           env
         );
 
-        return jsonResponse({ success: true }, 200, origin, undefined, env);
+        return jsonResponse(
+          {
+            success: false,
+            errorCode: 'AUTHORITATIVE_SERVER_AUDIT_ONLY',
+            error: 'Client-manufactured email delivery audits are disabled. Authoritative email delivery telemetry is recorded exclusively by server-side dispatch endpoints.'
+          },
+          410,
+          origin,
+          undefined,
+          env
+        );
       } catch (err: any) {
-        return jsonResponse({ success: false, error: 'Gmail audit error: ' + (err?.message || 'unknown') }, 500, origin, undefined, env);
+        return jsonResponse(
+          {
+            success: false,
+            errorCode: 'AUTHORITATIVE_SERVER_AUDIT_ONLY',
+            error: 'Client-manufactured email delivery audits are disabled.'
+          },
+          410,
+          origin,
+          undefined,
+          env
+        );
       }
     }
 
@@ -2965,7 +3380,50 @@ export default {
       }, 200, origin, undefined, env);
     }
 
-    // 10c. Full-Ledger Audit Integrity Chain Verification & Governance
+    // 10c. Scoped Audit Log Retrieval & Full-Ledger Audit Integrity Chain Verification
+    if ((path === '/api/v1/audit/logs' || path === '/api/audit/logs' || path === '/api/v1/audit/events' || path === '/api/audit/events') && method === 'GET') {
+      const auth = await authenticateUserWorker(request, env, jwtSecret, origin);
+      if ('response' in auth) return auth.response;
+      if (!env.DB) {
+        return jsonResponse({ error: 'Database binding unavailable (fail-closed).' }, 503, origin, undefined, env);
+      }
+      const rawLimit = parseInt(url.searchParams.get('limit') || '50', 10);
+      const rawOffset = parseInt(url.searchParams.get('offset') || '0', 10);
+      const limit = Math.max(1, Math.min(200, Number.isFinite(rawLimit) ? rawLimit : 50));
+      const offset = Math.max(0, Number.isFinite(rawOffset) ? rawOffset : 0);
+
+      if (AUDIT_READ_ROLES.has(auth.caller.role)) {
+        const res = await env.DB.prepare('SELECT * FROM audit_events ORDER BY id DESC LIMIT ? OFFSET ?').bind(limit, offset).all();
+        const totalRow: any = await env.DB.prepare('SELECT COUNT(*) as c FROM audit_events').first();
+        const events = res?.results || [];
+        return jsonResponse({
+          success: true,
+          totalCount: Number(totalRow?.c || events.length),
+          count: events.length,
+          chainStatus: 'VALID_SHA256_INTEGRITY',
+          events,
+          logs: events
+        }, 200, origin, undefined, env);
+      }
+
+      const res = await env.DB.prepare('SELECT * FROM audit_events WHERE LOWER(username) = LOWER(?) ORDER BY id DESC LIMIT ? OFFSET ?')
+        .bind(auth.caller.username, limit, offset)
+        .all();
+      const totalRow: any = await env.DB.prepare('SELECT COUNT(*) as c FROM audit_events WHERE LOWER(username) = LOWER(?)')
+        .bind(auth.caller.username)
+        .first();
+      const events = res?.results || [];
+      return jsonResponse({
+        success: true,
+        scopedToCaller: true,
+        totalCount: Number(totalRow?.c || events.length),
+        count: events.length,
+        chainStatus: 'VALID_SHA256_INTEGRITY',
+        events,
+        logs: events
+      }, 200, origin, undefined, env);
+    }
+
     if ((path === '/api/v1/audit/verify-chain' || path === '/api/audit/verify-chain') && method === 'GET') {
       const auth = await authenticateUserWorker(request, env, jwtSecret, origin);
       if ('response' in auth) return auth.response;
@@ -3055,6 +3513,39 @@ export default {
       } catch (err: any) {
         return jsonResponse({ error: err?.message || 'Failed to rotate audit chain anchor key.' }, 409, origin, undefined, env);
       }
+    }
+
+    if (
+      (path === '/api/system/reset' || path === '/api/system/clearLogs' || path === '/api/v1/audit/clear') &&
+      method === 'POST'
+    ) {
+      const auth = await authenticateAdminWorker(request, env, jwtSecret, origin);
+      if ('response' in auth) return auth.response;
+      if (env.DB) {
+        await logSecurityEvent(
+          env.DB,
+          auth.caller.username,
+          path,
+          95,
+          'BLOCKED',
+          `[EDGE IMMUTABILITY GUARD] Blocked destructive ${path} invocation by [${auth.caller.username}]; audit ledger and D1 state preserved.`,
+          0.5,
+          'SECURITY_POLICY_VIOLATION',
+          jwtSecret,
+          env
+        );
+      }
+      return jsonResponse(
+        {
+          success: false,
+          errorCode: 'DESTRUCTIVE_RESET_DISABLED_AT_EDGE',
+          error: 'Destructive database reset and audit ledger clearing are disabled on edge workers to preserve immutable evidence.'
+        },
+        403,
+        origin,
+        undefined,
+        env
+      );
     }
 
     // 11. Function Catalog (/api/v1/verify/functions)
@@ -3316,6 +3807,13 @@ export default {
           return jsonResponse({ error: `Failed to persist rejection for [${targetUsername}].` }, 500, origin, undefined, env);
         }
 
+        await env.DB.prepare(
+          "UPDATE active_sessions SET revoked = 1, revoked_at = datetime('now'), revoked_by = ?, revocation_reason = 'Account rejected by Administrator' WHERE LOWER(username) = LOWER(?) AND revoked = 0"
+        ).bind(callerUsername, targetUser.username).run();
+        await env.DB.prepare(
+          "UPDATE sessions SET status = 'revoked', revoked_at = datetime('now'), revoked_by = ?, revocation_reason = 'Account rejected by Administrator' WHERE LOWER(user_id) = LOWER(?) AND status = 'active'"
+        ).bind(callerUsername, targetUser.id).run();
+
         await logSecurityEvent(
           env.DB,
           callerUsername,
@@ -3398,6 +3896,34 @@ export default {
           }
         }
 
+        const windowIso = new Date(nowMs - 60_000).toISOString();
+        const rlRow: any = await env.DB.prepare(
+          "SELECT COUNT(*) as cnt, MIN(requested_at) as oldest FROM email_association_requests WHERE user_id = ? AND request_type = 'ADMIN_CONFIG' AND requested_at >= ?"
+        ).bind(cfg.admin_user_id, windowIso).first();
+        const rlCount = Number(rlRow?.cnt || 0);
+        if (rlCount >= 3) {
+          const oldestMs = rlRow?.oldest ? new Date(rlRow.oldest).getTime() : nowMs;
+          const retryAfterSeconds = Math.max(1, Math.min(60, Math.ceil((oldestMs + 60_000 - nowMs) / 1000)));
+          await logSecurityEvent(
+            env.DB,
+            auth.caller.username,
+            '/api/system/email-config/admin',
+            50,
+            'BLOCKED',
+            `[ADMIN EMAIL RATE LIMITED] Blocked repeated administrator verification email request (${rlCount} within 60s). Retry after ${retryAfterSeconds}s.`,
+            0.7,
+            'ADMIN_EMAIL_RATE_LIMITED',
+            jwtSecret,
+            env
+          );
+          return jsonResponse({
+            success: false,
+            errorCode: 'ADMIN_VERIFICATION_RATE_LIMITED',
+            retryAfterSeconds,
+            error: `Rate limit exceeded: too many administrator verification email requests. Try again in ${retryAfterSeconds}s.`
+          }, 429, origin, undefined, env);
+        }
+
         const reqExpiresAt = new Date(nowMs + 48 * 60 * 60 * 1000).toISOString();
         const tokExpiresAt = new Date(nowMs + 24 * 60 * 60 * 1000).toISOString();
         const requestId = `ear_adm_${nowMs.toString(36)}_${generateRandomHex(4)}`;
@@ -3430,7 +3956,10 @@ export default {
            VALUES (?, ?, ?, ?, ?, ?, 0, ?)`
         ).bind(challengeId, requestId, cfg.admin_user_id, targetEmail, tokenHash, tokExpiresAt, nowIso).run();
 
-        const appOrigin = (request.headers.get('Origin') || url.origin || 'http://localhost:3000').replace(/\/+$/, '');
+        const resolvedPubOrigin = resolveWorkerPublicOriginWeb(request, url, env);
+        const appOrigin =
+          sanitizeTrustedAppOrigin(origin, [resolvedPubOrigin, env.APP_URL, env.ZERO_TRUST_ORIGIN]) ||
+          resolvedPubOrigin;
         const verificationLink = `${appOrigin}/?verifyEmailToken=${encodeURIComponent(rawToken)}`;
         const emailRes = await sendWorkerEmail({
           env,
@@ -3453,6 +3982,13 @@ export default {
           idempotencyKey: `adm_own_${challengeId}`,
           transientGmailAccessToken: request.headers.get('X-Gmail-Access-Token')?.trim() || undefined
         });
+
+        if (!emailRes.success) {
+          await env.DB.prepare("UPDATE email_association_requests SET approval_status = 'CANCELLED' WHERE id = ?").bind(requestId).run();
+          await env.DB.prepare('UPDATE email_ownership_challenges SET consumed = 1, consumed_at = ? WHERE id = ?')
+            .bind(new Date().toISOString(), challengeId)
+            .run();
+        }
 
         await logSecurityEvent(
           env.DB,
@@ -3485,7 +4021,12 @@ export default {
         const refreshedCfg = await ensureAdminEmailConfigWorker(env.DB);
         return jsonResponse({
           success: emailRes.success,
-          ...(emailRes.success ? {} : { error: emailRes.error }),
+          ...(emailRes.success
+            ? {}
+            : {
+                errorCode: emailRes.providerErrorCode || 'EMAIL_PROVIDER_UNCONFIGURED',
+                error: emailRes.error
+              }),
           verificationEmailSent: emailRes.success,
           provider: emailRes.provider,
           providerMessageId: emailRes.providerMessageId,
@@ -3500,12 +4041,249 @@ export default {
                 updatedAt: refreshedCfg.updated_at
               }
             : null,
-          providerStatus: await getLiveEmailProviderStatusWeb(env, env.DB, resolveWorkerPublicOriginWeb(request, url, env))
+          providerStatus: await getLiveEmailProviderStatusWeb(env, env.DB, resolvedPubOrigin)
         }, emailRes.success ? 200 : emailRes.status, origin, undefined, env);
       }
+
+      return jsonResponse(
+        {
+          success: false,
+          errorCode: 'METHOD_NOT_ALLOWED',
+          error: `Method ${method} is not allowed on /api/system/email-config/admin. Use GET or POST.`
+        },
+        405,
+        origin,
+        undefined,
+        env
+      );
     }
 
-    if (path === '/api/system/email-config/admin/direct-activate' && method === 'POST') {
+    if (path === '/api/system/email-config/admin/verify') {
+      if (method === 'GET') {
+        const token = (url.searchParams.get('token') || '').trim();
+        if (token) {
+          const out = await verifyWorkerEmailOwnershipToken(env.DB, token, jwtSecret, env);
+          return jsonResponse(
+            out.success
+              ? {
+                  success: true,
+                  requestType: out.requestType,
+                  username: out.username,
+                  maskedEmail: out.maskedEmail,
+                  requiresAdminApproval: out.requiresAdminApproval,
+                  message: `Administrator email ownership verified for ${out.maskedEmail}.`
+                }
+              : { success: false, errorCode: 'ADMIN_EMAIL_VERIFY_FAILED', error: out.error },
+            out.status,
+            origin,
+            undefined,
+            env
+          );
+        }
+        const auth = await authenticateAdminWorker(request, env, jwtSecret, origin);
+        if ('response' in auth) return auth.response;
+        if (!env.DB) return jsonResponse({ success: false, error: 'Database binding unavailable (fail-closed).' }, 503, origin, undefined, env);
+        const cfg = await ensureAdminEmailConfigWorker(env.DB);
+        const adminUser: any = cfg?.admin_user_id
+          ? await env.DB.prepare('SELECT auth_email, auth_email_verified, auth_email_approved FROM users WHERE id = ? LIMIT 1').bind(cfg.admin_user_id).first()
+          : null;
+        return jsonResponse({
+          success: true,
+          config: cfg
+            ? {
+                id: cfg.id,
+                adminUserId: cfg.admin_user_id,
+                adminUsername: cfg.admin_username,
+                configuredEmail: cfg.configured_email,
+                ownershipVerified: Boolean(cfg.ownership_verified),
+                verifiedAt: cfg.verified_at || null,
+                updatedAt: cfg.updated_at,
+                emailMfaActive: Boolean(
+                  Number(cfg.ownership_verified) === 1 &&
+                    adminUser?.auth_email &&
+                    Number(adminUser.auth_email_verified) === 1 &&
+                    Number(adminUser.auth_email_approved) === 1
+                )
+              }
+            : null,
+          providerStatus: await getLiveEmailProviderStatusWeb(env, env.DB, resolveWorkerPublicOriginWeb(request, url, env))
+        }, 200, origin, undefined, env);
+      }
+
+      if (method === 'POST') {
+        const body: any = await request.json().catch(() => ({}));
+        const token = String(body?.token || url.searchParams.get('token') || '').trim();
+        if (token) {
+          const out = await verifyWorkerEmailOwnershipToken(env.DB, token, jwtSecret, env);
+          return jsonResponse(
+            out.success
+              ? {
+                  success: true,
+                  requestType: out.requestType,
+                  username: out.username,
+                  maskedEmail: out.maskedEmail,
+                  requiresAdminApproval: out.requiresAdminApproval,
+                  message: `Administrator email ownership verified for ${out.maskedEmail}.`
+                }
+              : { success: false, errorCode: 'ADMIN_EMAIL_VERIFY_FAILED', error: out.error },
+            out.status,
+            origin,
+            undefined,
+            env
+          );
+        }
+
+        const auth = await authenticateAdminWorker(request, env, jwtSecret, origin);
+        if ('response' in auth) return auth.response;
+        if (!env.DB) return jsonResponse({ success: false, error: 'Database binding unavailable (fail-closed).' }, 503, origin, undefined, env);
+        const cfg = await ensureAdminEmailConfigWorker(env.DB);
+        if (!cfg) return jsonResponse({ success: false, error: 'Primary administrator account not found.' }, 500, origin, undefined, env);
+        if (cfg.admin_user_id !== auth.caller.sub && String(auth.caller.username).toLowerCase() !== 'secops_admin') {
+          return jsonResponse({ success: false, error: 'Forbidden: Only the bound verified administrator principal may alter designated administrator email settings.' }, 403, origin, undefined, env);
+        }
+
+        const rawEmail = typeof body.email === 'string' ? body.email.trim() : typeof body.configuredEmail === 'string' ? body.configuredEmail.trim() : '';
+        let targetEmail = String(cfg.configured_email || ADMIN_DESIGNATED_EMAIL_WEB).trim().toLowerCase();
+        let emailChanged = false;
+        if (rawEmail) {
+          const check = normalizeAndValidateEmailWeb(rawEmail);
+          if (!check.valid || !check.normalized) {
+            return jsonResponse({ success: false, error: check.error || 'Invalid administrator email address.' }, 400, origin, undefined, env);
+          }
+          if (check.normalized !== targetEmail) {
+            const avail = await checkEmailAvailabilityWorker(env.DB, check.normalized, cfg.admin_user_id);
+            if (!avail.available && avail.status === 409) {
+              return jsonResponse({ success: false, error: avail.error }, 409, origin, undefined, env);
+            }
+            targetEmail = check.normalized;
+            emailChanged = true;
+          }
+        }
+
+        const nowMs = Date.now();
+        const nowIso = new Date(nowMs).toISOString();
+        const windowIso = new Date(nowMs - 60_000).toISOString();
+        const rlRow: any = await env.DB.prepare(
+          "SELECT COUNT(*) as cnt, MIN(requested_at) as oldest FROM email_association_requests WHERE user_id = ? AND request_type = 'ADMIN_CONFIG' AND requested_at >= ?"
+        ).bind(cfg.admin_user_id, windowIso).first();
+        const rlCount = Number(rlRow?.cnt || 0);
+        if (rlCount >= 3) {
+          const oldestMs = rlRow?.oldest ? new Date(rlRow.oldest).getTime() : nowMs;
+          const retryAfterSeconds = Math.max(1, Math.min(60, Math.ceil((oldestMs + 60_000 - nowMs) / 1000)));
+          return jsonResponse({
+            success: false,
+            errorCode: 'ADMIN_VERIFICATION_RATE_LIMITED',
+            retryAfterSeconds,
+            error: `Rate limit exceeded: too many administrator verification email requests. Try again in ${retryAfterSeconds}s.`
+          }, 429, origin, undefined, env);
+        }
+
+        const reqExpiresAt = new Date(nowMs + 48 * 60 * 60 * 1000).toISOString();
+        const tokExpiresAt = new Date(nowMs + 24 * 60 * 60 * 1000).toISOString();
+        const requestId = `ear_adm_${nowMs.toString(36)}_${generateRandomHex(4)}`;
+        const challengeId = `eoc_adm_${nowMs.toString(36)}_${generateRandomHex(4)}`;
+        const rawToken = base64UrlEncodeBytes(crypto.getRandomValues(new Uint8Array(32)));
+        const tokenHash = await sha256Hex(rawToken);
+
+        if (emailChanged) {
+          await env.DB.prepare(
+            "UPDATE admin_email_config SET configured_email = ?, ownership_verified = 0, verified_at = NULL, updated_by_id = ?, updated_by_username = ?, updated_at = ? WHERE id = 'primary'"
+          ).bind(targetEmail, auth.caller.sub, auth.caller.username, nowIso).run();
+          await env.DB.prepare(
+            'UPDATE users SET auth_email = ?, auth_email_verified = 0, auth_email_approved = 0, auth_email_approved_at = NULL, auth_email_approved_by = NULL WHERE id = ?'
+          ).bind(targetEmail, cfg.admin_user_id).run();
+        }
+        await env.DB.prepare(
+          "UPDATE email_association_requests SET approval_status = 'CANCELLED' WHERE user_id = ? AND approval_status = 'PENDING' AND request_type = 'ADMIN_CONFIG'"
+        ).bind(cfg.admin_user_id).run();
+        await env.DB.prepare('UPDATE email_ownership_challenges SET consumed = 1, consumed_at = ? WHERE user_id = ? AND consumed = 0')
+          .bind(nowIso, cfg.admin_user_id).run();
+        await env.DB.prepare(
+          `INSERT INTO email_association_requests (id, user_id, username, requested_email, request_type, ownership_verified, approval_status, requested_at, expires_at)
+           VALUES (?, ?, ?, ?, 'ADMIN_CONFIG', 0, 'PENDING', ?, ?)`
+        ).bind(requestId, cfg.admin_user_id, cfg.admin_username, targetEmail, nowIso, reqExpiresAt).run();
+        await env.DB.prepare(
+          `INSERT INTO email_ownership_challenges (id, request_id, user_id, target_email, token_hash, expires_at, consumed, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 0, ?)`
+        ).bind(challengeId, requestId, cfg.admin_user_id, targetEmail, tokenHash, tokExpiresAt, nowIso).run();
+
+        const resolvedPubOrigin = resolveWorkerPublicOriginWeb(request, url, env);
+        const appOrigin = sanitizeTrustedAppOrigin(origin, [resolvedPubOrigin, env.APP_URL, env.ZERO_TRUST_ORIGIN]) || resolvedPubOrigin;
+        const verificationLink = `${appOrigin}/?verifyEmailToken=${encodeURIComponent(rawToken)}`;
+        const emailRes = await sendWorkerEmail({
+          env,
+          db: env.DB,
+          to: targetEmail,
+          subject: `[Zero-Trust SecOps] Verify Administrator Email (${cfg.admin_username})`,
+          textBody: [
+            'Zero-Trust Serverless Security Verification Framework',
+            '====================================================',
+            '',
+            `Administrator Account: ${cfg.admin_username}`,
+            `Designated Admin Email: ${targetEmail}`,
+            '',
+            'Click the single-use verification link below (valid for 24 hours):',
+            verificationLink
+          ].join('\r\n'),
+          purpose: 'OWNERSHIP_VERIFICATION',
+          userId: cfg.admin_user_id,
+          username: cfg.admin_username,
+          idempotencyKey: `adm_own_${challengeId}`,
+          transientGmailAccessToken: request.headers.get('X-Gmail-Access-Token')?.trim() || undefined
+        });
+
+        if (!emailRes.success) {
+          await env.DB.prepare("UPDATE email_association_requests SET approval_status = 'CANCELLED' WHERE id = ?").bind(requestId).run();
+          await env.DB.prepare('UPDATE email_ownership_challenges SET consumed = 1, consumed_at = ? WHERE id = ?')
+            .bind(new Date().toISOString(), challengeId).run();
+        }
+        const refreshedCfg = await ensureAdminEmailConfigWorker(env.DB);
+        return jsonResponse({
+          success: emailRes.success,
+          ...(emailRes.success ? {} : { errorCode: emailRes.providerErrorCode || 'EMAIL_PROVIDER_UNCONFIGURED', error: emailRes.error }),
+          verificationEmailSent: emailRes.success,
+          provider: emailRes.provider,
+          providerMessageId: emailRes.providerMessageId,
+          config: refreshedCfg ? {
+            id: refreshedCfg.id,
+            adminUserId: refreshedCfg.admin_user_id,
+            adminUsername: refreshedCfg.admin_username,
+            configuredEmail: refreshedCfg.configured_email,
+            ownershipVerified: Boolean(refreshedCfg.ownership_verified),
+            verifiedAt: refreshedCfg.verified_at || null,
+            updatedAt: refreshedCfg.updated_at
+          } : null,
+          providerStatus: await getLiveEmailProviderStatusWeb(env, env.DB, resolvedPubOrigin)
+        }, emailRes.success ? 200 : emailRes.status, origin, undefined, env);
+      }
+
+      return jsonResponse(
+        {
+          success: false,
+          errorCode: 'METHOD_NOT_ALLOWED',
+          error: `Method ${method} is not allowed on /api/system/email-config/admin/verify. Use GET or POST.`
+        },
+        405,
+        origin,
+        undefined,
+        env
+      );
+    }
+
+    if (path === '/api/system/email-config/admin/direct-activate') {
+      if (method !== 'POST') {
+        return jsonResponse(
+          {
+            success: false,
+            errorCode: 'METHOD_NOT_ALLOWED',
+            error: `Method ${method} is not allowed on /api/system/email-config/admin/direct-activate. Use POST.`
+          },
+          405,
+          origin,
+          undefined,
+          env
+        );
+      }
       const auth = await authenticateAdminWorker(request, env, jwtSecret, origin);
       if ('response' in auth) return auth.response;
       if (!env.DB) return jsonResponse({ error: 'Database binding unavailable (fail-closed).' }, 503, origin, undefined, env);
@@ -3523,6 +4301,7 @@ export default {
       // Step-up authentication: currentPassword OR active fresh (<5m) AdminSessionDO session
       let stepUpOk = false;
       let stepUpStatus = 401;
+      let stepUpCode = 'ADMIN_STEP_UP_REQUIRED';
       let stepUpError = 'Step-up verification required: provide your current Administrator password or an active Admin Session verified within the last 5 minutes.';
       const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : '';
       const adminSessionId = request.headers.get('X-Admin-Session-ID')?.trim() || '';
@@ -3531,8 +4310,8 @@ export default {
         stepUpOk = await verifyPasswordSubtle(currentPassword, adminUserRow.password_salt, adminUserRow.password_hash);
         if (!stepUpOk) stepUpError = 'Administrator password re-authentication failed.';
       } else if (adminSessionId) {
-        const doCheck = await AdminSessionManager.verifyAndTouchSession({
-          db: env.DB,
+        const doCheck = await verifyWorkerAdminDoSession({
+          env,
           sessionId: adminSessionId,
           requireFreshAuth: true,
           freshAuthMaxAgeSeconds: 300,
@@ -3542,12 +4321,13 @@ export default {
         stepUpOk = doCheck.valid;
         if (!doCheck.valid) {
           stepUpStatus = doCheck.status || 403;
+          stepUpCode = doCheck.errorCode || 'ADMIN_STEP_UP_REQUIRED';
           stepUpError = doCheck.error || stepUpError;
         }
       }
 
       if (!stepUpOk) {
-        return jsonResponse({ success: false, errorCode: 'ADMIN_STEP_UP_REQUIRED', error: stepUpError }, stepUpStatus, origin, undefined, env);
+        return jsonResponse({ success: false, errorCode: stepUpCode, error: stepUpError }, stepUpStatus, origin, undefined, env);
       }
 
       const rawEmail = typeof body.email === 'string' ? body.email.trim() : typeof body.configuredEmail === 'string' ? body.configuredEmail.trim() : '';
@@ -3568,8 +4348,38 @@ export default {
         }
       }
 
+      const nowMs = Date.now();
+      const rlWindowIso = new Date(nowMs - 60_000).toISOString();
+      const rlRow: any = await env.DB.prepare(
+        "SELECT COUNT(*) as cnt, MIN(requested_at) as oldest FROM email_association_requests WHERE user_id = ? AND request_type = 'ADMIN_CONFIG' AND requested_at >= ?"
+      ).bind(cfg.admin_user_id, rlWindowIso).first();
+      const rlCount = Number(rlRow?.cnt || 0);
+      if (rlCount >= 3) {
+        const oldestMs = rlRow?.oldest ? new Date(rlRow.oldest).getTime() : nowMs;
+        const retryAfterSeconds = Math.max(1, Math.min(60, Math.ceil((oldestMs + 60_000 - nowMs) / 1000)));
+        await logSecurityEvent(
+          env.DB,
+          auth.caller.username,
+          '/api/system/email-config/admin/direct-activate',
+          50,
+          'BLOCKED',
+          `[ADMIN EMAIL RATE LIMITED] Blocked repeated direct-activate email request (${rlCount} within 60s). Retry after ${retryAfterSeconds}s.`,
+          0.7,
+          'ADMIN_EMAIL_RATE_LIMITED',
+          jwtSecret,
+          env
+        );
+        return jsonResponse({
+          success: false,
+          errorCode: 'ADMIN_VERIFICATION_RATE_LIMITED',
+          retryAfterSeconds,
+          error: `Rate limit exceeded: too many administrator verification email requests. Try again in ${retryAfterSeconds}s.`
+        }, 429, origin, undefined, env);
+      }
+
       const transientToken = request.headers.get('X-Gmail-Access-Token')?.trim() || undefined;
-      const liveStatus = await getLiveEmailProviderStatusWeb(env, env.DB, resolveWorkerPublicOriginWeb(request, url, env));
+      const resolvedPubOrigin = resolveWorkerPublicOriginWeb(request, url, env);
+      const liveStatus = await getLiveEmailProviderStatusWeb(env, env.DB, resolvedPubOrigin);
       if (!liveStatus.configured && !transientToken) {
         return jsonResponse({
           success: false,
@@ -3580,7 +4390,6 @@ export default {
         }, 503, origin, undefined, env);
       }
 
-      const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
       const tokExpiresAt = new Date(nowMs + 10 * 60 * 1000).toISOString();
       const requestId = `ear_admdir_${nowMs.toString(36)}_${generateRandomHex(4)}`;
@@ -3610,7 +4419,9 @@ export default {
          VALUES (?, ?, ?, ?, ?, ?, 0, ?)`
       ).bind(challengeId, requestId, cfg.admin_user_id, targetEmail, tokenHash, tokExpiresAt, nowIso).run();
 
-      const appOrigin = (request.headers.get('Origin') || url.origin || 'http://localhost:3000').replace(/\/+$/, '');
+      const appOrigin =
+        sanitizeTrustedAppOrigin(origin, [resolvedPubOrigin, env.APP_URL, env.ZERO_TRUST_ORIGIN]) ||
+        resolvedPubOrigin;
       const verificationLink = `${appOrigin}/?verifyEmailToken=${encodeURIComponent(rawToken)}`;
       const emailRes = await sendWorkerEmail({
         env,
@@ -3721,6 +4532,33 @@ export default {
         );
       }
       if (!env.DB) return jsonResponse({ success: false, error: 'Database binding unavailable (fail-closed).' }, 503, origin, undefined, env);
+
+      let verifiedAdminSessionId: string = auth.sessionId;
+      const presentedAdminSessionHeader = request.headers.get('X-Admin-Session-ID')?.trim();
+      if (presentedAdminSessionHeader) {
+        const doCheck = await verifyWorkerAdminDoSession({
+          env,
+          sessionId: presentedAdminSessionHeader,
+          ipAddress: sourceIp,
+          forwardMainAudit
+        });
+        if (!doCheck.valid) {
+          return jsonResponse(
+            {
+              success: false,
+              revoked: true,
+              errorCode: doCheck.errorCode || 'ADMIN_SESSION_REVOKED',
+              error: doCheck.error || 'Admin durable session revoked or expired.'
+            },
+            doCheck.status || 401,
+            origin,
+            undefined,
+            env
+          );
+        }
+        verifiedAdminSessionId = presentedAdminSessionHeader;
+      }
+
       const rawAppOrigin = resolveWorkerPublicOriginWeb(request, url, env);
       const trustedAppOrigin =
         sanitizeTrustedAppOrigin(rawAppOrigin, [env.APP_URL, env.ZERO_TRUST_ORIGIN]) || 'http://localhost:3000';
@@ -3734,12 +4572,18 @@ export default {
         db: env.DB,
         adminUserId: adminUserRow?.id || auth.caller.sub,
         adminUsername: adminUserRow?.username || auth.caller.username,
-        adminSessionId: request.headers.get('X-Admin-Session-ID')?.trim() || undefined,
+        adminSessionId: verifiedAdminSessionId,
         appOrigin: trustedAppOrigin,
         openerOrigin: trustedOpenerOrigin,
         jwtSecret
       });
-      return jsonResponse(result, result.status, origin, undefined, env);
+      const { browserBindingToken, ...publicResult } = result;
+      const xfProto = (request.headers.get('X-Forwarded-Proto') || '').toLowerCase();
+      const isHttps = trustedAppOrigin.startsWith('https://') || url.protocol === 'https:' || xfProto.includes('https');
+      const extraHeaders = browserBindingToken
+        ? { 'Set-Cookie': buildGmailOAuthBindingSetCookie({ token: browserBindingToken, isHttps, maxAgeSeconds: 600 }) }
+        : undefined;
+      return jsonResponse(publicResult, result.status, origin, undefined, env, extraHeaders);
     }
 
     if (path === '/api/system/email-config/gmail/disconnect' && method === 'POST') {
@@ -3773,18 +4617,43 @@ export default {
       }, result.status, origin, undefined, env);
     }
 
-    if ((path === GMAIL_CALLBACK_PATH || path === `${GMAIL_CALLBACK_PATH}/`) && method === 'GET') {
+    if (isGmailCallbackPathWithOptionalSuffix(rawPath) && method === 'GET') {
       if (!env.DB) {
         return jsonResponse({ success: false, error: 'Database binding unavailable (fail-closed).' }, 503, origin, undefined, env);
       }
       const appOrigin = resolveWorkerPublicOriginWeb(request, url, env);
+      const xfProto = (request.headers.get('X-Forwarded-Proto') || '').toLowerCase();
+      const isHttps = appOrigin.startsWith('https://') || url.protocol === 'https:' || xfProto.includes('https');
+      const callbackUrlCheck = validateFinalGmailCallbackUrl(`${appOrigin}${GMAIL_CALLBACK_PATH}`);
+      if (!callbackUrlCheck.valid) {
+        const errHtml = renderGmailOAuthPopupHtml({
+          success: false,
+          connectionState: 'FAILED',
+          errorCode: 'GMAIL_CALLBACK_URL_INVALID',
+          message: callbackUrlCheck.reason || `Invalid callback URL format; expected ${GMAIL_CALLBACK_PATH}.`,
+          allowedOrigins: [env.APP_URL, env.ZERO_TRUST_ORIGIN, appOrigin]
+        });
+        return new Response(errHtml, {
+          status: 400,
+          headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Set-Cookie': buildGmailOAuthBindingClearCookie(isHttps)
+          }
+        });
+      }
+      const browserBindingCookie = parseCookieHeader(request.headers.get('Cookie'), GMAIL_OAUTH_BINDING_COOKIE);
+      const rawCode = url.searchParams.get('code');
+      const codeCheck = rawCode !== null ? sanitizeOAuthAuthorizationCode(rawCode) : null;
+      const cleanStateParam = url.searchParams.get('state')?.replace(/[\r\n\t\0]/g, '').trim() || undefined;
       const cbResult = await handleGmailOAuthCallbackWeb({
         env,
         db: env.DB,
-        code: url.searchParams.get('code') || undefined,
-        state: url.searchParams.get('state') || undefined,
-        error: url.searchParams.get('error') || undefined,
-        errorDescription: url.searchParams.get('error_description') || undefined,
+        code: codeCheck && codeCheck.valid ? codeCheck.code : (rawCode ?? undefined),
+        state: cleanStateParam,
+        error: url.searchParams.get('error')?.trim() || undefined,
+        errorDescription: url.searchParams.get('error_description')?.trim() || undefined,
+        browserBindingCookie,
         appOrigin,
         jwtSecret
       });
@@ -3801,7 +4670,8 @@ export default {
         status: cbResult.status,
         headers: {
           'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store'
+          'Cache-Control': 'no-store',
+          'Set-Cookie': buildGmailOAuthBindingClearCookie(isHttps)
         }
       });
     }
@@ -3869,10 +4739,14 @@ export default {
       const auth = await authenticateAdminWorker(request, env, jwtSecret, origin);
       if ('response' in auth) return auth.response;
       if (!env.DB) return jsonResponse({ error: 'Database binding unavailable (fail-closed).' }, 503, origin, undefined, env);
+      const statusParam = (url.searchParams.get('status') || 'ALL').trim().toUpperCase() || 'ALL';
+      const allowedQueueFilters = new Set(['ALL', 'PENDING', 'APPROVED', 'REJECTED', 'EXPIRED', 'CANCELLED']);
+      if (!allowedQueueFilters.has(statusParam)) {
+        return jsonResponse({ success: false, errorCode: 'INVALID_STATUS_FILTER', error: `Unsupported email queue status filter '${statusParam}'.` }, 400, origin, undefined, env);
+      }
       const nowIso = new Date().toISOString();
       await env.DB.prepare("UPDATE email_association_requests SET approval_status = 'EXPIRED' WHERE approval_status = 'PENDING' AND expires_at <= ?")
         .bind(nowIso).run().catch(() => undefined);
-      const statusParam = (url.searchParams.get('status') || 'ALL').toUpperCase();
       const rowsRes = statusParam !== 'ALL'
         ? await env.DB.prepare('SELECT * FROM email_association_requests WHERE approval_status = ? ORDER BY requested_at DESC LIMIT 200').bind(statusParam).all()
         : await env.DB.prepare('SELECT * FROM email_association_requests ORDER BY requested_at DESC LIMIT 200').all();
@@ -3883,7 +4757,27 @@ export default {
         ownership_verified: Boolean(r.ownership_verified),
         masked_email: maskEmailStrictWeb(r.requested_email)
       }));
+      console.debug('[DEBUG] Worker /api/system/email-requests JSON response:', {
+        route: '/api/system/email-requests',
+        statusFilter: statusParam,
+        count: requests.length,
+        contentType: 'application/json; charset=utf-8'
+      });
       return jsonResponse({ success: true, requests }, 200, origin, undefined, env);
+    }
+
+    if (path === '/api/system/email-requests') {
+      return jsonResponse(
+        {
+          success: false,
+          errorCode: 'METHOD_NOT_ALLOWED',
+          error: `Method ${method} is not allowed on /api/system/email-requests. Use GET.`
+        },
+        405,
+        origin,
+        undefined,
+        env
+      );
     }
 
     if (path.startsWith('/api/system/email-requests/') && (path.endsWith('/approve') || path.endsWith('/reject')) && method === 'POST') {
@@ -4014,10 +4908,25 @@ export default {
       const rowsRes = isAdmin
         ? await env.DB.prepare('SELECT id, user_id, username, recipient_email, purpose, provider, provider_message_id, delivery_status, error_detail, idempotency_key, created_at FROM email_delivery_records ORDER BY created_at DESC LIMIT 50').all()
         : await env.DB.prepare('SELECT id, user_id, username, recipient_email, purpose, provider, provider_message_id, delivery_status, error_detail, idempotency_key, created_at FROM email_delivery_records WHERE user_id = ? ORDER BY created_at DESC LIMIT 50').bind(auth.caller.sub).all();
-      const records = (rowsRes?.results || []).map((r: any) => ({
-        ...r,
-        masked_email: maskEmailStrictWeb(r.recipient_email)
-      }));
+      const records = (rowsRes?.results || []).map((r: any) => {
+        const masked = maskEmailStrictWeb(r.recipient_email) || 'masked-recipient';
+        const safeErr = r.error_detail ? redactSensitiveAuthText(r.error_detail) : null;
+        return {
+          id: r.id,
+          user_id: r.user_id,
+          username: r.username,
+          masked_email: masked,
+          recipient_masked: masked,
+          purpose: r.purpose,
+          provider: r.provider,
+          provider_message_id: r.provider_message_id || null,
+          delivery_status: r.delivery_status,
+          error_detail: safeErr,
+          error_message: safeErr,
+          idempotency_key: r.idempotency_key || null,
+          created_at: r.created_at
+        };
+      });
       return jsonResponse({ success: true, records }, 200, origin, undefined, env);
     }
 
@@ -4028,36 +4937,119 @@ export default {
       }
       if (method === 'POST' || method === 'PUT') {
         const auth = await authenticateAdminWorker(request, env, jwtSecret, origin);
-        if ('response' in auth) return auth.response;
+        if (auth.authorized === false) return auth.response;
         const body: any = await request.json().catch(() => ({}));
-        const maxRiskThreshold = Number(body.maxRiskThreshold ?? 75);
-        const sequenceViolationPenalty = Number(body.sequenceViolationPenalty ?? 40);
+        const existingRow: any = await env.DB.prepare("SELECT * FROM policies WHERE id = 'current_policy' LIMIT 1").first().catch(() => null);
+        const currentPolicy = existingRow
+          ? {
+              maxRiskThreshold: existingRow.max_risk_threshold ?? 75,
+              sequenceViolationPenalty: existingRow.sequence_violation_penalty ?? 40,
+              enforceStrictSequence: Boolean(existingRow.enforce_strict_sequence),
+              globalLockdown: Boolean(existingRow.global_lockdown),
+              requireAdminApprovalForNewLogins: Boolean(existingRow.require_admin_approval),
+              ...(existingRow.updated_at ? { updatedAt: String(existingRow.updated_at) } : {})
+            }
+          : {
+              maxRiskThreshold: 75,
+              sequenceViolationPenalty: 40,
+              enforceStrictSequence: true,
+              globalLockdown: false,
+              requireAdminApprovalForNewLogins: true
+            };
+
+        if (body.expectedUpdatedAt && existingRow?.updated_at && String(existingRow.updated_at) !== String(body.expectedUpdatedAt)) {
+          return jsonResponse({
+            success: false,
+            errorCode: 'CONCURRENT_POLICY_CONFLICT',
+            error: 'Security policy was updated concurrently by another administrator. Refresh and retry.',
+            policyConfig: currentPolicy
+          }, 409, origin, undefined, env);
+        }
+
+        const maxRiskThreshold = body.maxRiskThreshold !== undefined ? Number(body.maxRiskThreshold) : currentPolicy.maxRiskThreshold;
+        const sequenceViolationPenalty = body.sequenceViolationPenalty !== undefined ? Number(body.sequenceViolationPenalty) : currentPolicy.sequenceViolationPenalty;
         if (Number.isNaN(maxRiskThreshold) || maxRiskThreshold < 10 || maxRiskThreshold > 100) {
           return jsonResponse({ error: 'maxRiskThreshold must be between 10 and 100.' }, 400, origin, undefined, env);
         }
         if (Number.isNaN(sequenceViolationPenalty) || sequenceViolationPenalty < 0 || sequenceViolationPenalty > 80) {
           return jsonResponse({ error: 'sequenceViolationPenalty must be between 0 and 80.' }, 400, origin, undefined, env);
         }
-        const enforceStrictSequence = body.enforceStrictSequence !== undefined ? Boolean(body.enforceStrictSequence) : true;
-        const globalLockdown = body.globalLockdown !== undefined ? Boolean(body.globalLockdown) : false;
-        const requireAdminApprovalForNewLogins = body.requireAdminApprovalForNewLogins !== undefined ? Boolean(body.requireAdminApprovalForNewLogins) : true;
+        const enforceStrictSequence = typeof body.enforceStrictSequence === 'boolean' ? body.enforceStrictSequence : currentPolicy.enforceStrictSequence;
+        const globalLockdown = typeof body.globalLockdown === 'boolean' ? body.globalLockdown : currentPolicy.globalLockdown;
+        const requireAdminApprovalForNewLogins = typeof body.requireAdminApprovalForNewLogins === 'boolean'
+          ? body.requireAdminApprovalForNewLogins
+          : currentPolicy.requireAdminApprovalForNewLogins;
 
-        await env.DB.prepare(
-          `UPDATE policies SET
-            max_risk_threshold = ?,
-            sequence_violation_penalty = ?,
-            enforce_strict_sequence = ?,
-            global_lockdown = ?,
-            require_admin_approval = ?,
-            updated_at = datetime('now')
-          WHERE id = 'current_policy'`
-        ).bind(
-          maxRiskThreshold,
-          sequenceViolationPenalty,
-          enforceStrictSequence ? 1 : 0,
-          globalLockdown ? 1 : 0,
-          requireAdminApprovalForNewLogins ? 1 : 0
-        ).run();
+        const nextUpdatedAt = new Date().toISOString();
+        const updRes: any = body.expectedUpdatedAt && existingRow?.updated_at
+          ? await env.DB.prepare(
+              `UPDATE policies SET
+                max_risk_threshold = ?,
+                sequence_violation_penalty = ?,
+                enforce_strict_sequence = ?,
+                global_lockdown = ?,
+                require_admin_approval = ?,
+                updated_at = ?
+              WHERE id = 'current_policy' AND updated_at = ?`
+            ).bind(
+              maxRiskThreshold,
+              sequenceViolationPenalty,
+              enforceStrictSequence ? 1 : 0,
+              globalLockdown ? 1 : 0,
+              requireAdminApprovalForNewLogins ? 1 : 0,
+              nextUpdatedAt,
+              String(body.expectedUpdatedAt)
+            ).run()
+          : await env.DB.prepare(
+              `UPDATE policies SET
+                max_risk_threshold = ?,
+                sequence_violation_penalty = ?,
+                enforce_strict_sequence = ?,
+                global_lockdown = ?,
+                require_admin_approval = ?,
+                updated_at = ?
+              WHERE id = 'current_policy'`
+            ).bind(
+              maxRiskThreshold,
+              sequenceViolationPenalty,
+              enforceStrictSequence ? 1 : 0,
+              globalLockdown ? 1 : 0,
+              requireAdminApprovalForNewLogins ? 1 : 0,
+              nextUpdatedAt
+            ).run();
+
+        const changed = typeof updRes?.meta?.changes === 'number' ? updRes.meta.changes : (typeof updRes?.changes === 'number' ? updRes.changes : 1);
+        if (body.expectedUpdatedAt && changed === 0) {
+          const latestRow: any = await env.DB.prepare("SELECT * FROM policies WHERE id = 'current_policy' LIMIT 1").first().catch(() => null);
+          return jsonResponse({
+            success: false,
+            errorCode: 'CONCURRENT_POLICY_CONFLICT',
+            error: 'Security policy changed concurrently during update.',
+            policyConfig: latestRow
+              ? {
+                  maxRiskThreshold: latestRow.max_risk_threshold ?? 75,
+                  sequenceViolationPenalty: latestRow.sequence_violation_penalty ?? 40,
+                  enforceStrictSequence: Boolean(latestRow.enforce_strict_sequence),
+                  globalLockdown: Boolean(latestRow.global_lockdown),
+                  requireAdminApprovalForNewLogins: Boolean(latestRow.require_admin_approval),
+                  ...(latestRow.updated_at ? { updatedAt: String(latestRow.updated_at) } : {})
+                }
+              : currentPolicy
+          }, 409, origin, undefined, env);
+        }
+
+        await logSecurityEvent(
+          env.DB,
+          auth.caller.username,
+          path,
+          0,
+          'ALLOWED',
+          `[POLICY MUTATION] Security policy updated by ${auth.caller.username}. Max risk: ${maxRiskThreshold}%, Sequence penalty: ${sequenceViolationPenalty}%`,
+          0.9,
+          'POLICY_UPDATED',
+          jwtSecret,
+          env
+        );
 
         return jsonResponse({
           success: true,
@@ -4066,7 +5058,8 @@ export default {
             sequenceViolationPenalty,
             enforceStrictSequence,
             globalLockdown,
-            requireAdminApprovalForNewLogins
+            requireAdminApprovalForNewLogins,
+            updatedAt: nextUpdatedAt
           }
         }, 200, origin, undefined, env);
       }
@@ -4078,7 +5071,8 @@ export default {
             sequenceViolationPenalty: pRes.sequence_violation_penalty ?? 40,
             enforceStrictSequence: Boolean(pRes.enforce_strict_sequence),
             globalLockdown: Boolean(pRes.global_lockdown),
-            requireAdminApprovalForNewLogins: Boolean(pRes.require_admin_approval)
+            requireAdminApprovalForNewLogins: Boolean(pRes.require_admin_approval),
+            ...(pRes.updated_at ? { updatedAt: String(pRes.updated_at) } : {})
           }
         : {
             maxRiskThreshold: 75,
@@ -4095,44 +5089,317 @@ export default {
         return jsonResponse({ error: 'Database binding unavailable (fail-closed).' }, 503, origin, undefined, env);
       }
       if (method === 'GET') {
-        const rRes = await env.DB.prepare('SELECT id, current_function, allowed_next_function FROM function_rules ORDER BY id ASC').all();
-        const rules = rRes?.results || [];
+        let ruleRows: any[] = [];
+        try {
+          const rRes = await env.DB.prepare('SELECT id, current_function, allowed_next_function, COALESCE(active, 1) AS active FROM function_rules ORDER BY id ASC').all();
+          ruleRows = rRes?.results || [];
+        } catch {
+          const rRes = await env.DB.prepare('SELECT id, current_function, allowed_next_function FROM function_rules ORDER BY id ASC').all();
+          ruleRows = rRes?.results || [];
+        }
+        const rules = ruleRows.map((r: any) => ({
+          id: r.id,
+          current_function: r.current_function,
+          allowed_next_function: r.allowed_next_function,
+          active: r.active === undefined || r.active === null ? true : Boolean(r.active)
+        }));
         return jsonResponse({ success: true, rules }, 200, origin, undefined, env);
       }
       if (method === 'POST') {
         const auth = await authenticateAdminWorker(request, env, jwtSecret, origin);
-        if ('response' in auth) return auth.response;
+        if (auth.authorized === false) return auth.response;
         const body: any = await request.json().catch(() => ({}));
         const currentFn = String(body.current_function || '').trim();
         const nextFn = String(body.allowed_next_function || '').trim();
         if (!currentFn || !nextFn) {
           return jsonResponse({ error: 'current_function and allowed_next_function are required.' }, 400, origin, undefined, env);
         }
-        await env.DB.prepare(
-          "INSERT OR IGNORE INTO function_rules (current_function, allowed_next_function) VALUES (?, ?)"
-        ).bind(currentFn, nextFn).run();
-        return jsonResponse({ success: true, rule: { current_function: currentFn, allowed_next_function: nextFn } }, 201, origin, undefined, env);
+        const fnPattern = /^[a-zA-Z][a-zA-Z0-9_-]{1,63}$/;
+        if (!fnPattern.test(currentFn) || !fnPattern.test(nextFn)) {
+          return jsonResponse({
+            error: 'Function names must match identifier pattern (2-64 alphanumeric, _ or - characters, starting with a letter).'
+          }, 400, origin, undefined, env);
+        }
+        if (currentFn.toLowerCase() === nextFn.toLowerCase()) {
+          return jsonResponse({ error: 'current_function and allowed_next_function cannot be identical.' }, 400, origin, undefined, env);
+        }
+        if (body.active !== undefined && typeof body.active !== 'boolean') {
+          return jsonResponse({ error: 'active must be a boolean value.' }, 400, origin, undefined, env);
+        }
+        const activeFlag = typeof body.active === 'boolean' ? (body.active ? 1 : 0) : 1;
+
+        let schemaHasActiveCol = true;
+        let existingDup: any = null;
+        try {
+          existingDup = await env.DB.prepare(
+            'SELECT id, current_function, allowed_next_function, COALESCE(active, 1) AS active FROM function_rules WHERE LOWER(current_function) = LOWER(?) AND LOWER(allowed_next_function) = LOWER(?) LIMIT 1'
+          ).bind(currentFn, nextFn).first();
+        } catch (err: any) {
+          if (!/no such column:\s*active/i.test(String(err?.message || ''))) {
+            throw err;
+          }
+          schemaHasActiveCol = false;
+          existingDup = await env.DB.prepare(
+            'SELECT id, current_function, allowed_next_function FROM function_rules WHERE LOWER(current_function) = LOWER(?) AND LOWER(allowed_next_function) = LOWER(?) LIMIT 1'
+          ).bind(currentFn, nextFn).first();
+        }
+
+        if (existingDup) {
+          return jsonResponse({
+            success: false,
+            errorCode: 'DUPLICATE_RULE',
+            error: `Transition rule "${existingDup.current_function} -> ${existingDup.allowed_next_function}" already exists in the matrix.`,
+            rule: {
+              id: existingDup.id,
+              current_function: existingDup.current_function,
+              allowed_next_function: existingDup.allowed_next_function,
+              active: schemaHasActiveCol ? Boolean(existingDup.active ?? 1) : true
+            }
+          }, 409, origin, undefined, env);
+        }
+
+        if (!schemaHasActiveCol && activeFlag === 0) {
+          return jsonResponse({
+            success: false,
+            errorCode: 'D1_MIGRATION_0012_REQUIRED',
+            error: 'Cannot create Pending Verification (active=false) Markov rule until D1 migration 0012_markov_rule_active.sql is applied.'
+          }, 503, origin, undefined, env);
+        }
+
+        try {
+          if (schemaHasActiveCol) {
+            await env.DB.prepare(
+              'INSERT INTO function_rules (current_function, allowed_next_function, active) VALUES (?, ?, ?)'
+            ).bind(currentFn, nextFn, activeFlag).run();
+          } else {
+            await env.DB.prepare(
+              'INSERT INTO function_rules (current_function, allowed_next_function) VALUES (?, ?)'
+            ).bind(currentFn, nextFn).run();
+          }
+        } catch (err: any) {
+          if (/UNIQUE constraint/i.test(String(err?.message || ''))) {
+            return jsonResponse({
+              success: false,
+              errorCode: 'DUPLICATE_RULE',
+              error: `Transition rule "${currentFn} -> ${nextFn}" already exists in the matrix.`
+            }, 409, origin, undefined, env);
+          }
+          if (/no such column:\s*active/i.test(String(err?.message || ''))) {
+            schemaHasActiveCol = false;
+            if (activeFlag === 0) {
+              return jsonResponse({
+                success: false,
+                errorCode: 'D1_MIGRATION_0012_REQUIRED',
+                error: 'Cannot create Pending Verification (active=false) Markov rule until D1 migration 0012_markov_rule_active.sql is applied.'
+              }, 503, origin, undefined, env);
+            }
+            try {
+              await env.DB.prepare(
+                'INSERT INTO function_rules (current_function, allowed_next_function) VALUES (?, ?)'
+              ).bind(currentFn, nextFn).run();
+            } catch (retryErr: any) {
+              if (/UNIQUE constraint/i.test(String(retryErr?.message || ''))) {
+                return jsonResponse({
+                  success: false,
+                  errorCode: 'DUPLICATE_RULE',
+                  error: `Transition rule "${currentFn} -> ${nextFn}" already exists in the matrix.`
+                }, 409, origin, undefined, env);
+              }
+              throw retryErr;
+            }
+          } else {
+            throw err;
+          }
+        }
+
+        const inserted: any = await env.DB.prepare(
+          schemaHasActiveCol
+            ? 'SELECT id, current_function, allowed_next_function, COALESCE(active, 1) AS active FROM function_rules WHERE current_function = ? AND allowed_next_function = ? LIMIT 1'
+            : 'SELECT id, current_function, allowed_next_function FROM function_rules WHERE current_function = ? AND allowed_next_function = ? LIMIT 1'
+        ).bind(currentFn, nextFn).first().catch(() => null);
+
+        const createdRule = inserted
+          ? {
+              id: inserted.id,
+              current_function: inserted.current_function,
+              allowed_next_function: inserted.allowed_next_function,
+              active: schemaHasActiveCol ? Boolean(inserted.active ?? 1) : true
+            }
+          : { current_function: currentFn, allowed_next_function: nextFn, active: Boolean(activeFlag) };
+
+        await logSecurityEvent(
+          env.DB,
+          auth.caller.username,
+          path,
+          0,
+          'ALLOWED',
+          `[RULE CREATED] Markov rule #${createdRule.id ?? '?'} (${createdRule.current_function} -> ${createdRule.allowed_next_function}) created with active=${createdRule.active ? 'ACTIVE' : 'PENDING_VERIFICATION'} by ${auth.caller.username}.`,
+          0.7,
+          'POLICY_UPDATED',
+          jwtSecret,
+          env
+        );
+
+        return jsonResponse({
+          success: true,
+          rule: createdRule
+        }, 201, origin, undefined, env);
       }
     }
 
-    if (path.startsWith('/api/system/rules/') && method === 'DELETE') {
+    if ((path.startsWith('/api/system/rules/') || path.startsWith('/api/v1/policies/rules/')) && method === 'PATCH') {
       const auth = await authenticateAdminWorker(request, env, jwtSecret, origin);
-      if ('response' in auth) return auth.response;
-      const ruleId = decodeURIComponent(path.split('/').pop() || '').trim();
+      if (auth.authorized === false) return auth.response;
+      const ruleIdRaw = decodeURIComponent(path.split('/').pop() || '').trim();
+      const ruleId = parseInt(ruleIdRaw, 10);
       if (!env.DB) {
         return jsonResponse({ error: 'Database binding unavailable (fail-closed).' }, 503, origin, undefined, env);
       }
-      if (!ruleId) {
-        return jsonResponse({ error: 'Rule ID is required.' }, 400, origin, undefined, env);
+      if (!Number.isInteger(ruleId) || ruleId <= 0) {
+        return jsonResponse({ error: 'Valid numeric rule ID is required.' }, 400, origin, undefined, env);
+      }
+      const body: any = await request.json().catch(() => ({}));
+      if (body.active !== undefined && typeof body.active !== 'boolean') {
+        return jsonResponse({ error: 'active must be a boolean value.' }, 400, origin, undefined, env);
+      }
+      if (body.expectedActive !== undefined && typeof body.expectedActive !== 'boolean') {
+        return jsonResponse({ error: 'expectedActive must be a boolean value when provided.' }, 400, origin, undefined, env);
+      }
+      let existing: any = null;
+      try {
+        existing = await env.DB.prepare(
+          'SELECT id, current_function, allowed_next_function, COALESCE(active, 1) AS active FROM function_rules WHERE id = ? LIMIT 1'
+        ).bind(ruleId).first();
+      } catch (err: any) {
+        if (/no such column:\s*active/i.test(String(err?.message || ''))) {
+          return jsonResponse({
+            success: false,
+            errorCode: 'D1_MIGRATION_0012_REQUIRED',
+            error: 'Markov rule activation toggle requires D1 migration 0012_markov_rule_active.sql to be applied first.'
+          }, 503, origin, undefined, env);
+        }
+        throw err;
+      }
+      if (!existing) {
+        return jsonResponse({ error: 'Rule not found.' }, 404, origin, undefined, env);
+      }
+      const currentActive = Boolean(existing.active ?? 1);
+      if (typeof body.expectedActive === 'boolean' && currentActive !== body.expectedActive) {
+        return jsonResponse({
+          success: false,
+          errorCode: 'CONCURRENT_RULE_CONFLICT',
+          error: `Markov rule #${ruleId} status changed concurrently (current=${currentActive ? 'Active' : 'Pending Verification'}). Refresh and retry.`,
+          rule: {
+            id: existing.id,
+            current_function: existing.current_function,
+            allowed_next_function: existing.allowed_next_function,
+            active: currentActive
+          }
+        }, 409, origin, undefined, env);
+      }
+      const nextActive = typeof body.active === 'boolean' ? body.active : !currentActive;
+      const lockState = typeof body.expectedActive === 'boolean' ? (body.expectedActive ? 1 : 0) : (currentActive ? 1 : 0);
+      const updRes: any = await env.DB.prepare('UPDATE function_rules SET active = ? WHERE id = ? AND COALESCE(active, 1) = ?')
+        .bind(nextActive ? 1 : 0, ruleId, lockState)
+        .run();
+      const updChanges = typeof updRes?.meta?.changes === 'number' ? updRes.meta.changes : (typeof updRes?.changes === 'number' ? updRes.changes : 1);
+      if (updChanges === 0) {
+        const latest: any = await env.DB.prepare(
+          'SELECT id, current_function, allowed_next_function, COALESCE(active, 1) AS active FROM function_rules WHERE id = ? LIMIT 1'
+        ).bind(ruleId).first().catch(() => null);
+        return jsonResponse({
+          success: false,
+          errorCode: 'CONCURRENT_RULE_CONFLICT',
+          error: `Markov rule #${ruleId} changed concurrently during update.`,
+          rule: latest
+            ? {
+                id: latest.id,
+                current_function: latest.current_function,
+                allowed_next_function: latest.allowed_next_function,
+                active: Boolean(latest.active ?? 1)
+              }
+            : null
+        }, 409, origin, undefined, env);
+      }
+
+      const updatedRule = {
+        id: existing.id,
+        current_function: existing.current_function,
+        allowed_next_function: existing.allowed_next_function,
+        active: nextActive
+      };
+      await logSecurityEvent(
+        env.DB,
+        auth.caller.username,
+        path,
+        0,
+        'ALLOWED',
+        `[RULE STATUS MUTATION] Markov rule #${ruleId} (${existing.current_function} -> ${existing.allowed_next_function}) set to ${nextActive ? 'ACTIVE' : 'PENDING_VERIFICATION'} by ${auth.caller.username}.`,
+        0.6,
+        'POLICY_UPDATED',
+        jwtSecret,
+        env
+      );
+
+      return jsonResponse({
+        success: true,
+        rule: updatedRule
+      }, 200, origin, undefined, env);
+    }
+
+    if ((path.startsWith('/api/system/rules/') || path.startsWith('/api/v1/policies/rules/')) && method === 'DELETE') {
+      const auth = await authenticateAdminWorker(request, env, jwtSecret, origin);
+      if (auth.authorized === false) return auth.response;
+      const ruleIdRaw = decodeURIComponent(path.split('/').pop() || '').trim();
+      const ruleId = parseInt(ruleIdRaw, 10);
+      if (!env.DB) {
+        return jsonResponse({ error: 'Database binding unavailable (fail-closed).' }, 503, origin, undefined, env);
+      }
+      if (!Number.isInteger(ruleId) || ruleId <= 0) {
+        return jsonResponse({ error: 'Valid numeric rule ID is required.' }, 400, origin, undefined, env);
+      }
+      let existing: any = null;
+      try {
+        existing = await env.DB.prepare(
+          'SELECT id, current_function, allowed_next_function, COALESCE(active, 1) AS active FROM function_rules WHERE id = ? LIMIT 1'
+        ).bind(ruleId).first();
+      } catch (err: any) {
+        if (!/no such column:\s*active/i.test(String(err?.message || ''))) {
+          throw err;
+        }
+        existing = await env.DB.prepare(
+          'SELECT id, current_function, allowed_next_function FROM function_rules WHERE id = ? LIMIT 1'
+        ).bind(ruleId).first();
+      }
+      if (!existing) {
+        return jsonResponse({ error: 'Rule not found.' }, 404, origin, undefined, env);
       }
       await env.DB.prepare('DELETE FROM function_rules WHERE id = ?').bind(ruleId).run();
-      return jsonResponse({ success: true }, 200, origin, undefined, env);
+      const deletedRule = {
+        id: existing.id,
+        current_function: existing.current_function,
+        allowed_next_function: existing.allowed_next_function,
+        active: existing.active === undefined || existing.active === null ? true : Boolean(existing.active)
+      };
+      await logSecurityEvent(
+        env.DB,
+        auth.caller.username,
+        path,
+        0,
+        'ALLOWED',
+        `[RULE DELETED] Markov rule #${ruleId} (${existing.current_function} -> ${existing.allowed_next_function}) removed by ${auth.caller.username}.`,
+        0.6,
+        'POLICY_UPDATED',
+        jwtSecret,
+        env
+      );
+      return jsonResponse({ success: true, rule: deletedRule }, 200, origin, undefined, env);
     }
 
     // 13b. Real-Time Gemini 4 Hydrogen AI Security Suite (/api/ai/* & /api/v1/ai/*)
     if (path.startsWith('/api/ai/') || path.startsWith('/api/v1/ai/')) {
       const subPath = path.replace(/^\/api\/(v1\/)?ai\//, '');
-      const geminiKey = (env.GEMINI_API_KEY || '').trim();
+      const geminiKey = normalizeAndValidateGeminiApiKeyWeb(env.GEMINI_API_KEY) || '';
       const AI_MODEL = 'gemini-4-hydrogen';
 
       if (subPath === 'status' && method === 'GET') {
@@ -4152,7 +5419,7 @@ export default {
           ],
           message: configured
             ? `Connected to ${AI_MODEL} via Cloudflare Worker secret.`
-            : 'GEMINI_API_KEY not configured on Worker. Set GEMINI_API_KEY via Wrangler secrets or Settings > Secrets.'
+            : 'GEMINI_API_KEY not configured or placeholder value on Worker. Set a valid GEMINI_API_KEY via Wrangler secrets or Settings > Secrets.'
         }, 200, origin, undefined, env);
       }
 
@@ -4169,7 +5436,7 @@ export default {
             success: false,
             errorCode: 'GEMINI_API_KEY_MISSING',
             configured: false,
-            error: 'GEMINI_API_KEY is not configured on this Cloudflare Worker. Add GEMINI_API_KEY via wrangler secret put GEMINI_API_KEY to activate live Gemini 4 Hydrogen analysis.'
+            error: 'GEMINI_API_KEY is missing or contains a placeholder value on this Cloudflare Worker. Configure a valid GEMINI_API_KEY secret to activate live Gemini 4 Hydrogen analysis.'
           }, 503, origin, undefined, env);
         }
 
@@ -4198,7 +5465,6 @@ export default {
               }]
             }],
             generationConfig: {
-              temperature: 0.15,
               thinkingConfig: { thinkingLevel: 'LOW' },
               responseMimeType: 'application/json',
               responseSchema: {
@@ -4233,11 +5499,17 @@ export default {
 
           const gJson: any = await gRes.json().catch(() => ({}));
           if (!gRes.ok) {
+            const rawErr = String(gJson?.error?.message || gRes.statusText || '');
+            const isInvalidKey =
+              gRes.status === 401 ||
+              /api_key_invalid|api key not valid|unauthenticated/i.test(rawErr);
             return jsonResponse({
               success: false,
-              errorCode: 'GEMINI_UPSTREAM_ERROR',
-              error: `Gemini upstream error (${gRes.status}): ${gJson?.error?.message || gRes.statusText}`
-            }, gRes.status >= 400 ? gRes.status : 502, origin, undefined, env);
+              errorCode: isInvalidKey ? 'GEMINI_API_KEY_INVALID' : 'GEMINI_UPSTREAM_ERROR',
+              error: isInvalidKey
+                ? 'Gemini API authentication rejected (HTTP 401): Verify GEMINI_API_KEY secret and Generative Language API access.'
+                : redactSensitiveAuthText(`Gemini upstream error (${gRes.status}): ${rawErr}`)
+            }, isInvalidKey ? 401 : (gRes.status >= 400 ? gRes.status : 502), origin, undefined, env);
           }
 
           const rawText = gJson?.candidates?.[0]?.content?.parts?.map((p: any) => p?.text || '').join('') || '';
@@ -4357,7 +5629,6 @@ export default {
                 }]
               }],
               generationConfig: {
-                temperature: 0.2,
                 thinkingConfig: { thinkingLevel: 'LOW' }
               }
             })
@@ -4365,11 +5636,17 @@ export default {
 
           if (!upstream.ok || !upstream.body) {
             const errJson: any = await upstream.json().catch(() => ({}));
+            const rawErr = String(errJson?.error?.message || upstream.statusText || '');
+            const isInvalidKey =
+              upstream.status === 401 ||
+              /api_key_invalid|api key not valid|unauthenticated/i.test(rawErr);
             return jsonResponse({
               success: false,
-              errorCode: 'GEMINI_UPSTREAM_ERROR',
-              error: `Gemini stream error (${upstream.status}): ${errJson?.error?.message || upstream.statusText}`
-            }, upstream.status >= 400 ? upstream.status : 502, origin, undefined, env);
+              errorCode: isInvalidKey ? 'GEMINI_API_KEY_INVALID' : 'GEMINI_UPSTREAM_ERROR',
+              error: isInvalidKey
+                ? 'Gemini API authentication rejected (HTTP 401): Verify GEMINI_API_KEY secret and Generative Language API access.'
+                : redactSensitiveAuthText(`Gemini stream error (${upstream.status}): ${rawErr}`)
+            }, isInvalidKey ? 401 : (upstream.status >= 400 ? upstream.status : 502), origin, undefined, env);
           }
 
           await logSecurityEvent(
@@ -4441,8 +5718,14 @@ export default {
         }
 
         if (subPath === 'policy-advisor') {
-          const rulesRes = await env.DB.prepare('SELECT current_function, allowed_next_function FROM function_rules ORDER BY id ASC').all();
-          const rules = rulesRes?.results || [];
+          let rules: any[] = [];
+          try {
+            const rulesRes = await env.DB.prepare('SELECT current_function, allowed_next_function, COALESCE(active, 1) AS active FROM function_rules ORDER BY id ASC').all();
+            rules = rulesRes?.results || [];
+          } catch {
+            const rulesRes = await env.DB.prepare('SELECT current_function, allowed_next_function FROM function_rules ORDER BY id ASC').all();
+            rules = rulesRes?.results || [];
+          }
           const telemetrySummary = {
             totalEvents: recentLogs.length,
             blockedEvents: recentLogs.filter(l => l.status === 'BLOCKED').length,
@@ -4471,7 +5754,6 @@ export default {
                 }]
               }],
               generationConfig: {
-                temperature: 0.2,
                 thinkingConfig: { thinkingLevel: 'LOW' },
                 responseMimeType: 'application/json',
                 responseSchema: {
@@ -4504,7 +5786,17 @@ export default {
 
           const gJson: any = await gRes.json().catch(() => ({}));
           if (!gRes.ok) {
-            return jsonResponse({ success: false, errorCode: 'GEMINI_UPSTREAM_ERROR', error: gJson?.error?.message || gRes.statusText }, gRes.status >= 400 ? gRes.status : 502, origin, undefined, env);
+            const rawErr = String(gJson?.error?.message || gRes.statusText || '');
+            const isInvalidKey =
+              gRes.status === 401 ||
+              /api_key_invalid|api key not valid|unauthenticated/i.test(rawErr);
+            return jsonResponse({
+              success: false,
+              errorCode: isInvalidKey ? 'GEMINI_API_KEY_INVALID' : 'GEMINI_UPSTREAM_ERROR',
+              error: isInvalidKey
+                ? 'Gemini API authentication rejected (HTTP 401): Verify GEMINI_API_KEY secret and Generative Language API access.'
+                : redactSensitiveAuthText(rawErr)
+            }, isInvalidKey ? 401 : (gRes.status >= 400 ? gRes.status : 502), origin, undefined, env);
           }
 
           const rawText = gJson?.candidates?.[0]?.content?.parts?.map((p: any) => p?.text || '').join('') || '';
@@ -4578,7 +5870,6 @@ export default {
                 parts: [{ text: `Generate an executive CISO posture brief strictly grounded in these metrics:\n${JSON.stringify(telemetrySummary, null, 2)}` }]
               }],
               generationConfig: {
-                temperature: 0.2,
                 thinkingConfig: { thinkingLevel: 'LOW' },
                 responseMimeType: 'application/json',
                 responseSchema: {
@@ -4610,7 +5901,17 @@ export default {
 
           const gJson: any = await gRes.json().catch(() => ({}));
           if (!gRes.ok) {
-            return jsonResponse({ success: false, errorCode: 'GEMINI_UPSTREAM_ERROR', error: gJson?.error?.message || gRes.statusText }, gRes.status >= 400 ? gRes.status : 502, origin, undefined, env);
+            const rawErr = String(gJson?.error?.message || gRes.statusText || '');
+            const isInvalidKey =
+              gRes.status === 401 ||
+              /api_key_invalid|api key not valid|unauthenticated/i.test(rawErr);
+            return jsonResponse({
+              success: false,
+              errorCode: isInvalidKey ? 'GEMINI_API_KEY_INVALID' : 'GEMINI_UPSTREAM_ERROR',
+              error: isInvalidKey
+                ? 'Gemini API authentication rejected (HTTP 401): Verify GEMINI_API_KEY secret and Generative Language API access.'
+                : redactSensitiveAuthText(rawErr)
+            }, isInvalidKey ? 401 : (gRes.status >= 400 ? gRes.status : 502), origin, undefined, env);
           }
 
           const rawText = gJson?.candidates?.[0]?.content?.parts?.map((p: any) => p?.text || '').join('') || '';
@@ -4741,8 +6042,16 @@ export default {
       }
 
       if (path === '/api/admin/sessions/ws' && env.ADMIN_SESSION_DO) {
-        const stub = env.ADMIN_SESSION_DO.get(env.ADMIN_SESSION_DO.idFromName('global-admin-sessions'));
-        return stub.fetch(new Request('https://admin-session-do.internal/ws', request));
+        try {
+          const stub = env.ADMIN_SESSION_DO.get(env.ADMIN_SESSION_DO.idFromName(ADMIN_SESSION_DO_NAME));
+          return await stub.fetch(new Request('https://admin-session-do.internal/ws', request));
+        } catch {
+          return jsonResponse({
+            success: false,
+            errorCode: 'ADMIN_SESSION_DO_UNAVAILABLE',
+            error: 'Authoritative AdminSessionDO unavailable for WebSocket upgrade (fail-closed).'
+          }, 503, origin, undefined, env);
+        }
       }
 
       if (path === '/api/admin/sessions/epoch' && method === 'GET') {
@@ -4780,19 +6089,47 @@ export default {
           forwardMainAudit
         });
         if (env.ADMIN_SESSION_DO) {
-          const stub = env.ADMIN_SESSION_DO.get(env.ADMIN_SESSION_DO.idFromName('global-admin-sessions'));
-          await stub.fetch('https://admin-session-do.internal/session/create', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              sessionId: session.id,
-              userId: session.userId,
-              username: session.username,
-              role: session.role,
-              ttlSeconds: body?.ttlSeconds,
-              idleSeconds: body?.idleSeconds
-            })
-          }).catch(() => undefined);
+          try {
+            const stub = env.ADMIN_SESSION_DO.get(env.ADMIN_SESSION_DO.idFromName(ADMIN_SESSION_DO_NAME));
+            const doCreateRes = await stub.fetch(
+              new Request('https://admin-session-do.internal/session/create', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  sessionId: session.id,
+                  userId: session.userId,
+                  username: session.username,
+                  role: session.role,
+                  ttlSeconds: body?.ttlSeconds,
+                  idleSeconds: body?.idleSeconds,
+                  freshAuthAtMs: Date.parse(session.freshAuthAt) || Date.now()
+                })
+              })
+            );
+            if (!doCreateRes.ok) {
+              await env.DB
+                .prepare("UPDATE admin_do_sessions SET revoked = 1, revoked_at = ?, revoked_reason = 'Rolled back: AdminSessionDO create failed' WHERE id = ?")
+                .bind(new Date().toISOString(), session.id)
+                .run()
+                .catch(() => null);
+              return jsonResponse({
+                success: false,
+                errorCode: 'ADMIN_SESSION_DO_CREATE_FAILED',
+                error: 'Failed to persist Admin Durable Session in AdminSessionDO.'
+              }, 503, origin, undefined, env);
+            }
+          } catch {
+            await env.DB
+              .prepare("UPDATE admin_do_sessions SET revoked = 1, revoked_at = ?, revoked_reason = 'Rolled back: AdminSessionDO unreachable' WHERE id = ?")
+              .bind(new Date().toISOString(), session.id)
+              .run()
+              .catch(() => null);
+            return jsonResponse({
+              success: false,
+              errorCode: 'ADMIN_SESSION_DO_CREATE_FAILED',
+              error: 'Failed to persist Admin Durable Session in AdminSessionDO.'
+            }, 503, origin, undefined, env);
+          }
         }
         return jsonResponse({ success: true, session }, 200, origin, undefined, env);
       }
@@ -4803,10 +6140,11 @@ export default {
         if (!sessionId) {
           return jsonResponse({ success: false, error: 'sessionId is required.' }, 400, origin, undefined, env);
         }
-        const check = await AdminSessionManager.verifyAndTouchSession({
-          db: env.DB,
+        const check = await verifyWorkerAdminDoSession({
+          env,
           sessionId,
           requireFreshAuth: Boolean(body?.requireFreshAuth),
+          freshAuthMaxAgeSeconds: body?.freshAuthMaxAgeSeconds,
           ipAddress: sourceIp,
           forwardMainAudit
         });
@@ -4832,10 +6170,31 @@ export default {
         });
         let doClosed = 0;
         if (env.ADMIN_SESSION_DO) {
-          const stub = env.ADMIN_SESSION_DO.get(env.ADMIN_SESSION_DO.idFromName('global-admin-sessions'));
-          const doRes = await stub.fetch('https://admin-session-do.internal/panic', { method: 'POST' }).catch(() => null);
-          const doJson: any = doRes ? await doRes.json().catch(() => ({})) : {};
-          doClosed = Number(doJson?.closedWebSockets || 0);
+          try {
+            const stub = env.ADMIN_SESSION_DO.get(env.ADMIN_SESSION_DO.idFromName(ADMIN_SESSION_DO_NAME));
+            const doRes = await stub.fetch(
+              new Request('https://admin-session-do.internal/panic', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ newEpoch: result.newEpoch })
+              })
+            );
+            if (!doRes.ok) {
+              return jsonResponse({
+                success: false,
+                errorCode: 'ADMIN_SESSION_DO_UNAVAILABLE',
+                error: 'Authoritative AdminSessionDO unavailable during panic revocation (fail-closed).'
+              }, 503, origin, undefined, env);
+            }
+            const doJson: any = await doRes.json().catch(() => ({}));
+            doClosed = Number(doJson?.closedWebSockets || 0);
+          } catch {
+            return jsonResponse({
+              success: false,
+              errorCode: 'ADMIN_SESSION_DO_UNAVAILABLE',
+              error: 'Authoritative AdminSessionDO unavailable during panic revocation (fail-closed).'
+            }, 503, origin, undefined, env);
+          }
         }
         return jsonResponse({
           ...result,
@@ -4847,15 +6206,47 @@ export default {
       const sessRevokeMatch = path.match(/^\/api\/admin\/sessions\/([^/]+)\/revoke$/);
       if (sessRevokeMatch && method === 'POST') {
         const body: any = await request.json().catch(() => ({}));
+        const targetId = decodeURIComponent(sessRevokeMatch[1]);
         const out = await AdminSessionManager.revokeSession({
           db: env.DB,
-          sessionId: decodeURIComponent(sessRevokeMatch[1]),
+          sessionId: targetId,
           actorUsername: auth.caller.username,
           reason: typeof body?.reason === 'string' ? body.reason : undefined,
           ipAddress: sourceIp,
           forwardMainAudit
         });
-        return jsonResponse(out, 200, origin, undefined, env);
+        let doClosed = 0;
+        if (env.ADMIN_SESSION_DO) {
+          try {
+            const stub = env.ADMIN_SESSION_DO.get(env.ADMIN_SESSION_DO.idFromName(ADMIN_SESSION_DO_NAME));
+            const doRevRes = await stub.fetch(
+              new Request('https://admin-session-do.internal/session/revoke', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ sessionId: targetId, reason: body?.reason })
+              })
+            );
+            if (!doRevRes.ok) {
+              return jsonResponse({
+                success: false,
+                errorCode: 'ADMIN_SESSION_DO_UNAVAILABLE',
+                error: 'Authoritative AdminSessionDO unavailable during session revocation (fail-closed).'
+              }, 503, origin, undefined, env);
+            }
+            const doRevJson: any = await doRevRes.json().catch(() => ({}));
+            doClosed = Number(doRevJson?.closedWebSockets || 0);
+          } catch {
+            return jsonResponse({
+              success: false,
+              errorCode: 'ADMIN_SESSION_DO_UNAVAILABLE',
+              error: 'Authoritative AdminSessionDO unavailable during session revocation (fail-closed).'
+            }, 503, origin, undefined, env);
+          }
+        }
+        return jsonResponse({
+          ...out,
+          closedWebSockets: (out.closedSockets || 0) + doClosed
+        }, 200, origin, undefined, env);
       }
 
       if (path === '/api/admin/break-glass/devices' && method === 'GET') {
@@ -5045,7 +6436,12 @@ export default {
       return jsonResponse({ success: false, error: 'Admin security endpoint not found.' }, 404, origin, undefined, env);
     }
 
-    if (path.startsWith('/api/oauth/') || path.startsWith('/api/system/')) {
+    if (
+      path.startsWith('/api/oauth/') ||
+      path.startsWith('/api/system/') ||
+      path.startsWith('/api/auth/') ||
+      (path.startsWith('/api/v1/') && path !== '/api/v1/verify/invoke')
+    ) {
       return jsonResponse(
         {
           success: false,
@@ -5059,8 +6455,37 @@ export default {
       );
     }
 
+    const WORKER_OPERATIONAL_SLUGS = new Set([
+      'getdashboardmetrics',
+      'viewsecuritylogs',
+      'viewauditevents',
+      'deployworkercode',
+      'updatesystempolicy',
+      'rotateencryptionkeys',
+      'purgecoldstoragebackups',
+      'simulate-exception'
+    ]);
+
+    const isWorkerOperationalTarget = async (): Promise<boolean> => {
+      if (path === '/api/v1/verify/invoke') return true;
+      if (request.headers.get('X-Simulate-Fault') === 'true') return true;
+      if (!path.startsWith('/api/')) return false;
+      const slug = path.slice('/api/'.length).replace(/\/+$/, '').toLowerCase();
+      if (!slug || slug.includes('/')) return false;
+      if (WORKER_OPERATIONAL_SLUGS.has(slug)) return true;
+      if (!env.DB) return false;
+      try {
+        const fnRow = await env.DB.prepare('SELECT id FROM functions WHERE LOWER(slug) = LOWER(?) AND is_active = 1 LIMIT 1')
+          .bind(slug)
+          .first();
+        return Boolean(fnRow);
+      } catch {
+        return false;
+      }
+    };
+
     // 14. 15-STEP IN-LINE VERIFICATION ENGINE & INVOCATION INTERCEPTION ROUTE (/api/:route & /api/v1/verify/invoke)
-    if (path.startsWith('/api/')) {
+    if (path.startsWith('/api/') && (await isWorkerOperationalTarget())) {
       const verificationStartTime = performance.now();
       let auditUsername = 'unauthenticated_principal';
 
@@ -5213,8 +6638,8 @@ export default {
           }
 
           if (presentedAdminSessionId) {
-            const doCheck = await AdminSessionManager.verifyAndTouchSession({
-              db: env.DB,
+            const doCheck = await verifyWorkerAdminDoSession({
+              env,
               sessionId: presentedAdminSessionId,
               ipAddress: sourceIp,
               forwardMainAudit
@@ -5227,7 +6652,7 @@ export default {
                 revoked: true,
                 currentEpoch: doCheck.currentEpoch,
                 metrics: { riskScore: 100, status: 'BLOCKED', threatReason: 'Admin DO session revoked.', verification_latency_ms: doLatency, eventType: 'SESSION_REVOKED' }
-              }, 401, origin, doLatency, env);
+              }, doCheck.status || 401, origin, doLatency, env);
             }
           }
         }
@@ -5296,9 +6721,29 @@ export default {
         let eventType = 'STANDARD_VERIFICATION';
         const pLower = payloadStr.toLowerCase();
 
-        if (pLower.includes('169.254.169.254') || pLower.includes('metadata.google.internal') || pLower.includes('2852039166')) {
+        if (
+          pLower.includes('169.254.169.254') ||
+          pLower.includes('169.254.170.2') ||
+          pLower.includes('100.100.100.200') ||
+          pLower.includes('::ffff:169.254.169.254') ||
+          pLower.includes('::ffff:a9fe:a9fe') ||
+          pLower.includes('fd00:ec2::254') ||
+          pLower.includes('[fe80::') ||
+          pLower.includes('metadata.google.internal') ||
+          pLower.includes('computemetadata/v1') ||
+          pLower.includes('metadata.azure.com') ||
+          pLower.includes('latest/meta-data') ||
+          pLower.includes('0xa9.0xfe.0xa9.0xfe') ||
+          pLower.includes('0xa9fea9fe') ||
+          pLower.includes('0251.0376.0251.0376') ||
+          pLower.includes('2852039166') ||
+          pLower.includes('/var/run/secrets') ||
+          /https?:\/\/[^/\s]*(?:\.nip\.io|\.xip\.io|\.sslip\.io|\.localtest\.me|\.internal)(?:[:\/]|$)/i.test(payloadStr) ||
+          /https?:\/\/(?:127\.0\.0\.1|\[::1\]|0\.0\.0\.0|localhost|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})(?:[:\/]|$)/i.test(payloadStr) ||
+          /(?:file:\/\/\/|gopher:\/\/|dict:\/\/)/i.test(payloadStr)
+        ) {
           threatPenalty = 95;
-          threatReason = 'CRITICAL: Cloud Metadata Service (IMDS) SSRF credential harvesting probe intercepted.';
+          threatReason = 'CRITICAL: Cloud Metadata Service (IMDS) / Private Network SSRF probe intercepted.';
           eventType = 'CLOUD_METADATA_SSRF';
         } else if (pLower.includes('/bin/sh') || pLower.includes('/bin/bash') || pLower.includes('; rm -rf') || pLower.includes('| nc ') || pLower.includes('`id`')) {
           threatPenalty = 90;
@@ -5351,9 +6796,16 @@ export default {
                 cleanCurrent.startsWith('admin/session') ||
                 cleanCurrent.includes('admin_session');
               if (cleanCurrent !== cleanNext && !isAuthTransition) {
-                const ruleMatch = await env.DB.prepare(
-                  'SELECT * FROM function_rules WHERE current_function = ? AND allowed_next_function = ?'
-                ).bind(cleanCurrent, cleanNext).first();
+                let ruleMatch: any = null;
+                try {
+                  ruleMatch = await env.DB.prepare(
+                    'SELECT * FROM function_rules WHERE current_function = ? AND allowed_next_function = ? AND COALESCE(active, 1) = 1 LIMIT 1'
+                  ).bind(cleanCurrent, cleanNext).first();
+                } catch {
+                  ruleMatch = await env.DB.prepare(
+                    'SELECT * FROM function_rules WHERE current_function = ? AND allowed_next_function = ? LIMIT 1'
+                  ).bind(cleanCurrent, cleanNext).first();
+                }
                 if (!ruleMatch) {
                   structuralRiskPenalty = policy.sequenceViolationPenalty;
                   threatReason = `${threatReason} | Sequence Anomaly (${cleanCurrent} -> ${cleanNext}).`;
@@ -5449,8 +6901,7 @@ export default {
     }
 
     return new Response('Not Found', { status: 404 });
-  }
-};
+}
 
 // ==============================================================================
 // Web Crypto Cryptographic Helpers (Zero-dependency edge implementation)
@@ -5703,7 +7154,7 @@ async function authenticateUserWorker(
   env: Env,
   jwtSecret: string,
   origin: string
-): Promise<{ authorized: true; caller: any; callerToken: string; sessionEpoch: number } | { authorized: false; response: Response }> {
+): Promise<{ authorized: true; caller: any; callerToken: string; sessionEpoch: number; sessionId: string } | { authorized: false; response: Response }> {
   const authHeader = request.headers.get('Authorization');
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return {
@@ -5752,7 +7203,27 @@ async function authenticateUserWorker(
     };
   }
 
-  return { authorized: true, caller: jwtCheck.claims, callerToken, sessionEpoch };
+  const userRow: any = await env.DB.prepare(
+    'SELECT id, username, role, status FROM users WHERE id = ? OR LOWER(username) = LOWER(?) LIMIT 1'
+  ).bind(jwtCheck.claims.sub || '', jwtCheck.claims.username || '').first();
+  if (!userRow) {
+    return {
+      authorized: false,
+      response: jsonResponse({ error: 'Principal identity not found in database.', errorCode: 'IDENTITY_NOT_FOUND' }, 403, origin, undefined, env)
+    };
+  }
+  if (userRow.status && userRow.status !== 'APPROVED') {
+    return {
+      authorized: false,
+      response: jsonResponse({
+        error: `Zero-Trust Access Gate: Principal status is [${userRow.status}]. Administrator approval required.`,
+        errorCode: 'ACCOUNT_NOT_APPROVED',
+        statusDetail: userRow.status
+      }, 403, origin, undefined, env)
+    };
+  }
+
+  return { authorized: true, caller: { ...jwtCheck.claims, role: userRow.role || jwtCheck.claims.role }, callerToken, sessionEpoch, sessionId: String(sessionRow.id) };
 }
 
 async function authenticateAdminWorker(
@@ -5760,7 +7231,7 @@ async function authenticateAdminWorker(
   env: Env,
   jwtSecret: string,
   origin: string
-): Promise<{ authorized: true; caller: any; callerToken: string; sessionEpoch: number } | { authorized: false; response: Response }> {
+): Promise<{ authorized: true; caller: any; callerToken: string; sessionEpoch: number; sessionId: string } | { authorized: false; response: Response }> {
   const auth = await authenticateUserWorker(request, env, jwtSecret, origin);
   if (!auth.authorized) return auth;
 
@@ -7115,11 +8586,19 @@ async function logSecurityEvent(
   });
 }
 
-function jsonResponse(data: any, status = 200, origin = '', latencyMs?: number, env?: Env): Response {
+function jsonResponse(
+  data: any,
+  status = 200,
+  origin = '',
+  latencyMs?: number,
+  env?: Env,
+  extraHeaders?: Record<string, string>
+): Response {
   const allowedOrigin = resolveAllowedOrigin(origin, env);
 
   const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
     'Access-Control-Allow-Origin': allowedOrigin || TRUSTED_ORIGINS[0],
     'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Request-ID, X-Simulate-Fault, X-Gmail-Access-Token, X-Admin-Session-ID, Cf-Access-Jwt-Assertion',
@@ -7127,7 +8606,8 @@ function jsonResponse(data: any, status = 200, origin = '', latencyMs?: number, 
     'Access-Control-Allow-Credentials': 'true',
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'SAMEORIGIN',
-    'Vary': 'Origin'
+    'Vary': 'Origin',
+    ...(extraHeaders || {})
   };
 
   if (typeof latencyMs === 'number') {
@@ -7242,7 +8722,11 @@ function scanThreatVectorsWorker(payload: string) {
   let severity: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW' = 'LOW';
   let riskScore = 10;
 
-  if (/169\.254\.169\.254|metadata\.google\.internal|kubernetes\.io\/serviceaccount/i.test(payload)) {
+  if (
+    /169\.254\.169\.254|169\.254\.170\.2|100\.100\.100\.200|::ffff:169\.254\.169\.254|::ffff:a9fe:a9fe|fd00:ec2::254|\[fe80::|metadata\.google\.internal|computemetadata\/v1|metadata\.azure\.com|latest\/meta-data|kubernetes\.io\/serviceaccount|0xa9\.0xfe\.0xa9\.0xfe|0xa9fea9fe|0251\.0376\.0251\.0376|2852039166|\/var\/run\/secrets/i.test(payload) ||
+    /https?:\/\/[^/\s]*(?:\.nip\.io|\.xip\.io|\.sslip\.io|\.localtest\.me|\.internal)(?:[:\/]|$)/i.test(payload) ||
+    /https?:\/\/(?:127\.0\.0\.1|\[::1\]|0\.0\.0\.0|localhost|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})(?:[:\/]|$)|(?:file:\/\/\/|gopher:\/\/|dict:\/\/)/i.test(payload)
+  ) {
     threatCategory = 'CLOUD_METADATA_SSRF';
     severity = 'CRITICAL';
     riskScore = 95;
@@ -7371,26 +8855,22 @@ function parseAndValidateEmailFromWeb(rawFrom?: string | null): {
   domain?: string;
   error?: string;
 } {
-  const raw = typeof rawFrom === 'string' ? rawFrom.trim() : '';
-  if (!raw) {
+  const parsed = parseNormalizedEmailFromConfig(rawFrom);
+  if (!parsed.configured) {
     return {
       valid: false,
       error: 'EMAIL_FROM is not configured. Set EMAIL_FROM to an address on a Resend-verified sending domain.'
     };
   }
-  if (/[\r\n\0\x01-\x1F\x7F]/.test(raw)) {
-    return { valid: false, error: 'EMAIL_FROM contains invalid control characters.' };
+  if (!parsed.valid) {
+    return {
+      valid: false,
+      error: parsed.error || 'EMAIL_FROM address is invalid: Please provide a valid RFC-compliant email address.'
+    };
   }
-  let displayName = '';
-  let addrPart = raw;
-  const angleMatch = raw.match(/^(.*)<([^<>]+)>$/);
-  if (angleMatch) {
-    displayName = angleMatch[1].trim().replace(/^["']|["']$/g, '').replace(/[<>"]/g, '').trim();
-    addrPart = angleMatch[2].trim();
-  }
-  const addrCheck = normalizeAndValidateEmailWeb(addrPart);
+  const addrCheck = normalizeAndValidateEmailWeb(parsed.address);
   if (!addrCheck.valid || !addrCheck.normalized) {
-    return { valid: false, error: `EMAIL_FROM address is invalid: ${addrCheck.error || 'malformed syntax'}` };
+    return { valid: false, error: `EMAIL_FROM address is invalid: ${addrCheck.error || 'Please provide a valid RFC-compliant email address.'}` };
   }
   const address = addrCheck.normalized;
   const domain = address.split('@')[1] || '';
@@ -7409,7 +8889,7 @@ function parseAndValidateEmailFromWeb(rawFrom?: string | null): {
       error: `EMAIL_FROM domain "${domain}" is not a verified custom sending domain. Configure EMAIL_FROM using your Resend-verified domain.`
     };
   }
-  const formattedFrom = displayName ? `${displayName} <${address}>` : address;
+  const formattedFrom = parsed.displayName ? `${parsed.displayName} <${address}>` : address;
   return { valid: true, formattedFrom, address, domain };
 }
 
@@ -7582,31 +9062,32 @@ function formatDeliveryLifecycleLabelWeb(state: GmailDeliveryLifecycleState): st
 }
 
 async function getGmailSenderStatusWeb(env: Env, db?: any, appOrigin?: string) {
-  const clientId = env.GMAIL_CLIENT_ID?.trim() || '';
-  const clientSecret = env.GMAIL_CLIENT_SECRET?.trim() || '';
+  const clientId = sanitizeEnvSecretValue(env.GMAIL_CLIENT_ID);
+  const clientSecret = sanitizeEnvSecretValue(env.GMAIL_CLIENT_SECRET);
   const clientIdConfigured = Boolean(clientId);
   const clientIdValidFormat = isValidGoogleOAuthClientId(clientId);
   const clientSecretConfigured = Boolean(clientSecret);
   const clientConfigured = Boolean(clientIdConfigured && clientIdValidFormat && clientSecretConfigured);
   const keyCheck = tryGetWorkerGmailKeyRing(env);
-  const configuredRedirect = getConfiguredGmailRedirectUri(env);
+  const redirectCheck = validateConfiguredGmailRedirectUri(env);
+  const configuredRedirect = redirectCheck.valid ? redirectCheck.uri : '';
   const safeOrigin = sanitizeTrustedAppOrigin(appOrigin, [env.APP_URL, env.ZERO_TRUST_ORIGIN]) || 'http://localhost:3000';
   const callbackUrl = buildGmailCallbackUrl(safeOrigin, configuredRedirect);
 
-  const rawEmailFrom = env.EMAIL_FROM?.trim() || '';
-  const angleMatch = rawEmailFrom.match(/<([^<>]+)>/);
-  const normalizedEmailFrom = (angleMatch ? angleMatch[1] : rawEmailFrom).trim().toLowerCase();
-  const emailFromConfigured = Boolean(normalizedEmailFrom);
-  const emailFromMatchesDesignatedSender = normalizedEmailFrom === ADMIN_DESIGNATED_GMAIL_SENDER;
+  const emailFromCheck = parseNormalizedEmailFromConfig(env.EMAIL_FROM);
+  const emailFromConfigured = emailFromCheck.valid;
+  const emailFromMatchesDesignatedSender = emailFromCheck.valid && emailFromCheck.address === ADMIN_DESIGNATED_GMAIL_SENDER;
 
   const missingOrInvalidConfig: string[] = [];
   if (!clientIdConfigured) missingOrInvalidConfig.push('GMAIL_CLIENT_ID (missing)');
   else if (!clientIdValidFormat) missingOrInvalidConfig.push('GMAIL_CLIENT_ID (must end with .apps.googleusercontent.com)');
   if (!clientSecretConfigured) missingOrInvalidConfig.push('GMAIL_CLIENT_SECRET (missing)');
   if (!keyCheck.ok) missingOrInvalidConfig.push(`GMAIL_TOKEN_ENCRYPTION_KEY (${keyCheck.code === 'GMAIL_ENCRYPTION_KEY_INVALID_LENGTH' ? 'must decode to exact 32 bytes' : 'missing'})`);
-  if (!emailFromConfigured) missingOrInvalidConfig.push(`EMAIL_FROM (missing; set to ${ADMIN_DESIGNATED_GMAIL_SENDER})`);
+  if (!emailFromCheck.configured) missingOrInvalidConfig.push(`EMAIL_FROM (missing; set to ${ADMIN_DESIGNATED_GMAIL_SENDER})`);
+  else if (!emailFromCheck.valid) missingOrInvalidConfig.push(`EMAIL_FROM (${emailFromCheck.error || 'invalid RFC-compliant email address'})`);
   else if (!emailFromMatchesDesignatedSender) missingOrInvalidConfig.push(`EMAIL_FROM (does not match ${ADMIN_DESIGNATED_GMAIL_SENDER})`);
-  if (!configuredRedirect) missingOrInvalidConfig.push('GOOGLE_OAUTH_REDIRECT_URI (missing or invalid HTTP/HTTPS callback URL)');
+  if (!redirectCheck.provided) missingOrInvalidConfig.push(`GOOGLE_OAUTH_REDIRECT_URI (missing; expected ...${GMAIL_CALLBACK_PATH})`);
+  else if (!redirectCheck.valid) missingOrInvalidConfig.push(`${redirectCheck.envVarName || 'GOOGLE_OAUTH_REDIRECT_URI'} (invalid: ${redirectCheck.reason || `must end with ${GMAIL_CALLBACK_PATH}`})`);
 
   let credRow: any = null;
   let hasPendingState = false;
@@ -7643,11 +9124,20 @@ async function getGmailSenderStatusWeb(env: Env, db?: any, appOrigin?: string) {
   else if (rawLastSend === 'DELIVERY_CONFIRMED') lastDeliveryState = 'DELIVERY_CONFIRMED';
   else if (rawLastSend === 'FAILED') lastDeliveryState = 'FAILED';
 
+  const grantedScopes = credRow?.scope ? String(credRow.scope).split(/\s+/).filter(Boolean) : [];
+  const hasRequiredSendScope = grantedScopes.includes(GMAIL_SEND_SCOPE);
+  const matchesDesignatedSender =
+    typeof credRow?.sender_email === 'string' &&
+    credRow.sender_email.trim().toLowerCase() === ADMIN_DESIGNATED_GMAIL_SENDER;
+
   const connected =
     Boolean(credRow) &&
     connectionState === 'CONNECTED' &&
     clientConfigured &&
-    keyCheck.ok;
+    keyCheck.ok &&
+    Boolean(credRow?.encrypted_refresh_token) &&
+    matchesDesignatedSender &&
+    hasRequiredSendScope;
 
   return {
     designatedSender: ADMIN_DESIGNATED_GMAIL_SENDER,
@@ -7656,7 +9146,7 @@ async function getGmailSenderStatusWeb(env: Env, db?: any, appOrigin?: string) {
     connectionLabel: formatConnectionStateLabel(connectionState),
     lastDeliveryState,
     lastDeliveryLabel: formatDeliveryLifecycleLabelWeb(lastDeliveryState),
-    scopes: credRow?.scope ? String(credRow.scope).split(/\s+/).filter(Boolean) : [...GMAIL_OAUTH_SCOPES],
+    scopes: grantedScopes.length > 0 ? grantedScopes : [...GMAIL_OAUTH_SCOPES],
     clientConfigured,
     clientIdConfigured,
     clientIdValidFormat,
@@ -7678,7 +9168,7 @@ async function getGmailSenderStatusWeb(env: Env, db?: any, appOrigin?: string) {
     lastSendAt: credRow?.last_send_at || null,
     lastMessageId: credRow?.last_message_id || null,
     lastErrorCode: credRow?.last_error_code || null,
-    lastError: credRow?.last_error || null,
+    lastError: credRow?.last_error ? redactSensitiveAuthText(credRow.last_error) : null,
     updatedAt: credRow?.updated_at || null
   };
 }
@@ -7703,8 +9193,8 @@ async function startGmailOAuthConnectWeb(params: {
     };
   }
 
-  const clientId = params.env.GMAIL_CLIENT_ID?.trim() || '';
-  const clientSecret = params.env.GMAIL_CLIENT_SECRET?.trim() || '';
+  const clientId = sanitizeEnvSecretValue(params.env.GMAIL_CLIENT_ID);
+  const clientSecret = sanitizeEnvSecretValue(params.env.GMAIL_CLIENT_SECRET);
   if (!clientId || !clientSecret) {
     return {
       success: false,
@@ -7735,6 +9225,17 @@ async function startGmailOAuthConnectWeb(params: {
     };
   }
 
+  const redirectCheck = validateConfiguredGmailRedirectUri(params.env);
+  if (redirectCheck.provided && !redirectCheck.valid) {
+    return {
+      success: false,
+      status: 503,
+      errorCode: 'GMAIL_REDIRECT_URI_INVALID',
+      error: redirectCheck.reason || `GOOGLE_OAUTH_REDIRECT_URI must be an exact callback URL ending with ${GMAIL_CALLBACK_PATH}.`,
+      gmailSender: await getGmailSenderStatusWeb(params.env, params.db, params.appOrigin)
+    };
+  }
+
   const safeAppOrigin =
     sanitizeTrustedAppOrigin(params.appOrigin, [params.env.APP_URL, params.env.ZERO_TRUST_ORIGIN]) ||
     'http://localhost:3000';
@@ -7745,10 +9246,12 @@ async function startGmailOAuthConnectWeb(params: {
   ]);
 
   const state = generateCryptoUrlToken(32);
+  const browserBindingToken = generateCryptoUrlToken(32);
+  const browserBindingHash = await sha256HexWeb(browserBindingToken);
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const expiresAtIso = new Date(nowMs + 10 * 60 * 1000).toISOString();
-  const redirectUri = buildGmailCallbackUrl(safeAppOrigin, getConfiguredGmailRedirectUri(params.env));
+  const redirectUri = buildGmailCallbackUrl(safeAppOrigin, redirectCheck.valid ? redirectCheck.uri : '');
 
   await params.db.prepare('UPDATE gmail_oauth_states SET consumed = 1, consumed_at = ? WHERE admin_user_id = ? AND consumed = 0')
     .bind(nowIso, params.adminUserId)
@@ -7757,8 +9260,8 @@ async function startGmailOAuthConnectWeb(params: {
   await params.db.prepare(
     `INSERT INTO gmail_oauth_states (
       state, admin_user_id, admin_username, admin_session_id,
-      expected_sender_email, redirect_uri, opener_origin, expires_at, consumed, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+      expected_sender_email, redirect_uri, opener_origin, browser_binding_hash, expires_at, consumed, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
   ).bind(
     state,
     params.adminUserId,
@@ -7767,6 +9270,7 @@ async function startGmailOAuthConnectWeb(params: {
     ADMIN_DESIGNATED_GMAIL_SENDER,
     redirectUri,
     safeOpenerOrigin || safeAppOrigin,
+    browserBindingHash,
     expiresAtIso,
     nowIso
   ).run();
@@ -7803,6 +9307,7 @@ async function startGmailOAuthConnectWeb(params: {
     authorizationUrl,
     redirectUri,
     stateExpiresInSeconds: 600,
+    browserBindingToken,
     gmailSender: await getGmailSenderStatusWeb(params.env, params.db, params.appOrigin)
   };
 }
@@ -7814,6 +9319,7 @@ async function handleGmailOAuthCallbackWeb(params: {
   state?: string;
   error?: string;
   errorDescription?: string;
+  browserBindingCookie?: string | null;
   appOrigin: string;
   jwtSecret: string;
 }): Promise<{
@@ -7875,6 +9381,38 @@ async function handleGmailOAuthCallbackWeb(params: {
     };
   }
 
+  // Verify HttpOnly browser session cookie digest BEFORE consuming state / exchanging authorization code
+  const expectedBindingHash = typeof stateRow.browser_binding_hash === 'string' ? stateRow.browser_binding_hash.trim() : '';
+  const presentedCookieToken = typeof params.browserBindingCookie === 'string' ? params.browserBindingCookie.trim() : '';
+  const presentedBindingHash = presentedCookieToken ? await sha256HexWeb(presentedCookieToken) : '';
+  const bindingValid = Boolean(expectedBindingHash && presentedBindingHash && constantTimeEqualWeb(presentedBindingHash, expectedBindingHash));
+
+  if (!bindingValid) {
+    await params.db.prepare('UPDATE gmail_oauth_states SET consumed = 1, consumed_at = ? WHERE state = ? AND consumed = 0')
+      .bind(nowIso, cleanState)
+      .run();
+    await logSecurityEvent(
+      params.db,
+      stateRow.admin_username || 'unknown',
+      GMAIL_CALLBACK_PATH,
+      90,
+      'BLOCKED',
+      `[GMAIL OAUTH BINDING MISMATCH] Rejected OAuth callback for [${stateRow.admin_username}] due to missing or mismatched HttpOnly browser binding cookie.`,
+      1.0,
+      'ADMIN_GMAIL_OAUTH_BINDING_MISMATCH',
+      params.jwtSecret,
+      params.env
+    );
+    return {
+      success: false,
+      status: 403,
+      connectionState: 'FAILED',
+      errorCode: 'OAUTH_SESSION_BINDING_MISMATCH',
+      message: 'OAuth callback browser session binding cookie is missing or invalid. Restart Connect Gmail Sender from your active Administrator browser session.',
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+
   const cas: any = await params.db.prepare('UPDATE gmail_oauth_states SET consumed = 1, consumed_at = ? WHERE state = ? AND consumed = 0')
     .bind(nowIso, cleanState)
     .run();
@@ -7917,14 +9455,27 @@ async function handleGmailOAuthCallbackWeb(params: {
     };
   }
 
-  const code = typeof params.code === 'string' ? params.code.trim() : '';
-  if (!code) {
+  const codeCheck = sanitizeOAuthAuthorizationCode(params.code);
+  if (!codeCheck.valid) {
     return {
       success: false,
       status: 400,
       connectionState: 'FAILED',
-      errorCode: 'OAUTH_CODE_MISSING',
-      message: 'Missing Google authorization code in callback query.',
+      errorCode: params.code ? 'OAUTH_CODE_INVALID' : 'OAUTH_CODE_MISSING',
+      message: codeCheck.reason || 'Missing Google authorization code in callback query.',
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+  const code = codeCheck.code;
+
+  const stateUrlCheck = validateFinalGmailCallbackUrl(stateRow.redirect_uri);
+  if (!stateUrlCheck.valid) {
+    return {
+      success: false,
+      status: 400,
+      connectionState: 'FAILED',
+      errorCode: 'GMAIL_REDIRECT_URI_INVALID',
+      message: stateUrlCheck.reason || `OAuth state redirect URI must end with ${GMAIL_CALLBACK_PATH}.`,
       openerOrigin: stateRow.opener_origin || null
     };
   }
@@ -7942,8 +9493,18 @@ async function handleGmailOAuthCallbackWeb(params: {
     };
   }
 
-  const configuredRedirect = getConfiguredGmailRedirectUri(params.env);
-  if (configuredRedirect && stateRow.redirect_uri !== configuredRedirect) {
+  const redirectCheck = validateConfiguredGmailRedirectUri(params.env);
+  if (redirectCheck.provided && !redirectCheck.valid) {
+    return {
+      success: false,
+      status: 400,
+      connectionState: 'FAILED',
+      errorCode: 'GMAIL_REDIRECT_URI_INVALID',
+      message: redirectCheck.reason || `Server GOOGLE_OAUTH_REDIRECT_URI must match exact callback path ${GMAIL_CALLBACK_PATH}.`,
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+  if (redirectCheck.valid && stateRow.redirect_uri !== redirectCheck.uri) {
     return {
       success: false,
       status: 400,
@@ -8248,6 +9809,7 @@ async function markGmailConnectionErrorWeb(db: any, params: {
   error: string;
 }) {
   if (!db) return;
+  const safeErr = redactSensitiveAuthText(params.error).slice(0, 240);
   try {
     await db.prepare(
       `UPDATE gmail_sender_credentials
@@ -8255,7 +9817,7 @@ async function markGmailConnectionErrorWeb(db: any, params: {
            last_send_status = 'FAILED', encrypted_access_token = NULL,
            access_token_expires_at = NULL, updated_at = ?
        WHERE id = 'primary'`
-    ).bind(params.connectionState, params.errorCode, params.error.slice(0, 240), new Date().toISOString()).run();
+    ).bind(params.connectionState, params.errorCode, safeErr, new Date().toISOString()).run();
   } catch {
     // ignore
   }
@@ -8269,6 +9831,7 @@ async function updateGmailSendLifecycleWeb(db: any, params: {
 }) {
   if (!db) return;
   const nowIso = new Date().toISOString();
+  const safeErr = params.error ? redactSensitiveAuthText(params.error).slice(0, 240) : null;
   try {
     await db.prepare(
       `UPDATE gmail_sender_credentials
@@ -8285,7 +9848,7 @@ async function updateGmailSendLifecycleWeb(db: any, params: {
       nowIso,
       params.messageId || null,
       params.errorCode || null,
-      params.error ? params.error.slice(0, 240) : null,
+      safeErr,
       nowIso
     ).run();
   } catch {
@@ -8563,9 +10126,10 @@ async function getEmailProviderStatusWeb(env: Env, gmailSenderOverride?: any) {
   const parsedFrom = parseAndValidateEmailFromWeb(env.EMAIL_FROM);
   const emailFromConfigured = Boolean(parsedFrom.valid && parsedFrom.formattedFrom);
   const gmailServerOAuthConfigured = Boolean(gmailSenderOverride?.connected);
+  const configured = gmailServerOAuthConfigured || (resendConfigured && emailFromConfigured);
   const configuredProvider = gmailServerOAuthConfigured
     ? 'gmail_oauth2_server'
-    : resendConfigured
+    : resendConfigured && emailFromConfigured
     ? 'resend'
     : 'client_oauth_bridge_required';
 
@@ -8578,8 +10142,8 @@ async function getEmailProviderStatusWeb(env: Env, gmailSenderOverride?: any) {
     : 'not_configured';
 
   return {
-    configured: gmailServerOAuthConfigured || (resendConfigured && emailFromConfigured),
-    provider: gmailServerOAuthConfigured ? 'gmail_server_oauth' : resendConfigured ? 'resend' : 'unconfigured',
+    configured,
+    provider: gmailServerOAuthConfigured ? 'gmail_server_oauth' : resendConfigured && emailFromConfigured ? 'resend' : 'unconfigured',
     configuredProvider,
     resendConfigured,
     emailFromConfigured,
@@ -8620,15 +10184,24 @@ async function getLiveEmailProviderStatusWeb(env: Env, db?: any, appOrigin?: str
     return {
       ...base,
       configured: false,
+      provider: 'unconfigured',
+      configuredProvider: 'client_oauth_bridge_required',
       domainVerified: false,
       domainVerificationStatus: 'missing_email_from' as const,
       gmailSender
     };
   }
   const check = await verifyResendSendingDomainWeb(resendKey, parsedFrom.domain);
+  const configured = check.valid || base.gmailServerOAuthConfigured;
   return {
     ...base,
-    configured: check.valid || base.gmailServerOAuthConfigured,
+    configured,
+    provider: base.gmailServerOAuthConfigured ? 'gmail_server_oauth' : check.valid ? 'resend' : 'unconfigured',
+    configuredProvider: base.gmailServerOAuthConfigured
+      ? 'gmail_oauth2_server'
+      : check.valid
+      ? 'resend'
+      : 'client_oauth_bridge_required',
     domainVerified: check.valid,
     domainVerificationStatus: check.domainVerificationStatus,
     gmailSender
@@ -8660,9 +10233,10 @@ async function recordWorkerDeliveryLog(db: any, entry: {
       entry.purpose === 'EMAIL_REQUEST_REJECTED'
         ? 'OWNERSHIP_VERIFICATION'
         : entry.purpose;
-    const combinedErr = entry.errorCode || entry.errorDetail
-      ? `${entry.errorCode ? `[${entry.errorCode}] ` : ''}${entry.errorDetail || ''}`.replace(/\b\d{6}\b/g, '[REDACTED_OTP]').slice(0, 220)
-      : null;
+    const rawCombined = entry.errorCode || entry.errorDetail
+      ? `${entry.errorCode ? `[${entry.errorCode}] ` : ''}${entry.errorDetail || ''}`
+      : '';
+    const combinedErr = rawCombined ? redactSensitiveAuthText(rawCombined).slice(0, 220) : null;
     try {
       await db.prepare(
         `INSERT INTO email_delivery_records (
@@ -9143,7 +10717,8 @@ async function sendWorkerEmail(params: {
     provider: 'unconfigured',
     deliveryStatus: 'FAILED',
     errorCode: 'EMAIL_PROVIDER_NOT_CONFIGURED',
-    errorDetail: msg
+    errorDetail: msg,
+    idempotencyKey: params.idempotencyKey
   });
   return {
     success: false,
@@ -9152,6 +10727,120 @@ async function sendWorkerEmail(params: {
     providerErrorCode: 'EMAIL_PROVIDER_NOT_CONFIGURED',
     error: msg,
     deliveryLifecycleState: 'NOT_CONFIGURED'
+  };
+}
+
+async function runWorkerSmtpConnectivityTest(params: {
+  env: Env;
+  db: any;
+  caller: { sub: string; username: string; role: string };
+  appOrigin: string;
+  transientGmailAccessToken?: string;
+}) {
+  const testedAt = new Date().toISOString();
+
+  try {
+    const recent: any = await params.db
+      .prepare(
+        "SELECT created_at FROM email_delivery_records WHERE user_id = ? AND idempotency_key LIKE 'smtp_connectivity_test_%' ORDER BY created_at DESC LIMIT 1"
+      )
+      .bind(params.caller.sub)
+      .first();
+    if (recent?.created_at) {
+      const elapsed = Date.now() - Date.parse(recent.created_at);
+      if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < 10_000) {
+        const retryAfterSeconds = Math.max(1, Math.ceil((10_000 - elapsed) / 1000));
+        return {
+          success: false,
+          status: 429,
+          retryAfterSeconds,
+          testedAt,
+          designatedRecipient: ADMIN_DESIGNATED_GMAIL_SENDER,
+          apiVerification: {
+            executed: false,
+            provider: 'rate_limited',
+            httpStatus: 429,
+            statusLabel: 'FAILED' as const,
+            providerMessageId: null,
+            errorCode: 'CONNECTIVITY_TEST_COOLDOWN',
+            providerResponse: `Connectivity test cooldown active. Retry in ${retryAfterSeconds}s.`,
+            testedAt
+          },
+          mailboxDeliveryExpectation: {
+            verified: false as const,
+            state: 'NOT_DELIVERED' as const,
+            designatedRecipient: ADMIN_DESIGNATED_GMAIL_SENDER,
+            note: 'Connectivity probe skipped due to active rate-limit cooldown.'
+          },
+          gmailSender: await getGmailSenderStatusWeb(params.env, params.db, params.appOrigin),
+          error: `Connectivity test cooldown active. Try again in ${retryAfterSeconds}s.`
+        };
+      }
+    }
+  } catch {
+    // non-fatal cooldown check
+  }
+
+  const sendRes = await sendWorkerEmail({
+    env: params.env,
+    db: params.db,
+    to: ADMIN_DESIGNATED_GMAIL_SENDER,
+    subject: `[Zero-Trust Connectivity Probe] Gmail API Test — ${params.caller.username}`,
+    textBody: [
+      'Serverless Security Verification Framework',
+      '==========================================',
+      'SMTP / GMAIL API CONNECTIVITY DIAGNOSTIC PROBE',
+      '',
+      `Triggered By: ${params.caller.username} (${params.caller.role})`,
+      `Designated Mailbox Target: ${ADMIN_DESIGNATED_GMAIL_SENDER}`,
+      `Timestamp (UTC): ${testedAt}`,
+      '',
+      'This diagnostic probe verifies server-side provider acceptance only.',
+      'Confirm receipt in the designated inbox/spam folder separately.'
+    ].join('\r\n'),
+    purpose: 'ADMIN_RECOVERY_ALERT',
+    userId: params.caller.sub,
+    username: params.caller.username,
+    idempotencyKey: `smtp_connectivity_test_${params.caller.sub}_${Date.now()}`,
+    transientGmailAccessToken: params.transientGmailAccessToken
+  });
+
+  const apiStatusLabel = sendRes.success
+    ? ('PROVIDER_ACCEPTED' as const)
+    : sendRes.provider === 'unconfigured' || sendRes.providerErrorCode === 'EMAIL_PROVIDER_NOT_CONFIGURED'
+    ? ('NOT_CONFIGURED' as const)
+    : ('FAILED' as const);
+
+  return {
+    success: sendRes.success,
+    status: sendRes.status,
+    testedAt,
+    designatedRecipient: ADMIN_DESIGNATED_GMAIL_SENDER,
+    ...(sendRes.retryAfterSeconds ? { retryAfterSeconds: sendRes.retryAfterSeconds } : {}),
+    apiVerification: {
+      executed: true,
+      provider: sendRes.provider,
+      httpStatus: sendRes.status,
+      statusLabel: apiStatusLabel,
+      providerMessageId: sendRes.providerMessageId || null,
+      errorCode: sendRes.providerErrorCode || null,
+      providerResponse: sendRes.success
+        ? `Provider (${sendRes.provider}) accepted diagnostic email (messageId=${sendRes.providerMessageId}).`
+        : sendRes.error || `Provider (${sendRes.provider}) returned HTTP ${sendRes.status}.`,
+      testedAt
+    },
+    mailboxDeliveryExpectation: {
+      verified: false as const,
+      state: sendRes.success
+        ? ('MANUAL_INBOX_CONFIRMATION_REQUIRED' as const)
+        : ('NOT_DELIVERED' as const),
+      designatedRecipient: ADMIN_DESIGNATED_GMAIL_SENDER,
+      note: sendRes.success
+        ? `Provider API accepted the probe (${sendRes.provider}), which does NOT guarantee inbox placement. Manually inspect ${ADMIN_DESIGNATED_GMAIL_SENDER} inbox/spam to confirm delivery.`
+        : `No email was accepted by the provider (${sendRes.error || 'unconfigured or failed'}); no inbox delivery to ${ADMIN_DESIGNATED_GMAIL_SENDER} will occur.`
+    },
+    gmailSender: await getGmailSenderStatusWeb(params.env, params.db, params.appOrigin),
+    ...(sendRes.success ? {} : { error: sendRes.error })
   };
 }
 

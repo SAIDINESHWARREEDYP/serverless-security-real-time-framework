@@ -6,6 +6,7 @@ import {
 import { AdminAuditService, MainAuditForwarder } from '../security/adminAuditService.ts';
 import { AdminAccessWorker } from '../security/adminAccessWorker.ts';
 
+export const ADMIN_SESSION_DO_NAME = 'global-admin-sessions';
 export const DEFAULT_ADMIN_SESSION_TTL_SECONDS = 900; // 15 minutes strict ceiling
 export const DEFAULT_ADMIN_IDLE_TIMEOUT_SECONDS = 300; // 5 minutes inactivity ceiling
 export const FRESH_AUTH_MAX_AGE_SECONDS = 300;
@@ -597,7 +598,8 @@ export class AdminSessionDO {
     }
   }
 
-  async fetch(request: Request): Promise<Response> {
+  async fetch(requestOrUrl: Request | string, init?: RequestInit): Promise<Response> {
+    const request = requestOrUrl instanceof Request ? requestOrUrl : new Request(requestOrUrl, init);
     const url = new URL(request.url);
     const pathname = url.pathname;
 

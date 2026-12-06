@@ -5,7 +5,7 @@
  */
 
 import { AdminAccessWorker } from './security/adminAccessWorker.ts';
-import { AdminSessionManager } from './durableObjects/AdminSessionDO.ts';
+import { ADMIN_SESSION_DO_NAME, AdminSessionManager } from './durableObjects/AdminSessionDO.ts';
 import { BreakGlassWorkflow } from './security/breakGlassWorkflow.ts';
 import { AdminAuditService } from './security/adminAuditService.ts';
 import { HoneypotWorker } from './security/honeypotWorker.ts';
@@ -39,6 +39,8 @@ export default {
       return jsonRes({ success: false, errorCode: 'ADMIN_DB_UNAVAILABLE', error: 'D1 binding missing (fail-closed).' }, 503);
     }
 
+    try {
+
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method.toUpperCase();
@@ -62,8 +64,8 @@ export default {
     let authoritativeEpoch = config.panicRevocationEpoch;
     if (env.ADMIN_SESSION_DO && typeof env.ADMIN_SESSION_DO.idFromName === 'function') {
       try {
-        const stub = env.ADMIN_SESSION_DO.get(env.ADMIN_SESSION_DO.idFromName('global-admin-session-do'));
-        const epochRes = await stub.fetch('https://admin-do.internal/epoch');
+        const stub = env.ADMIN_SESSION_DO.get(env.ADMIN_SESSION_DO.idFromName(ADMIN_SESSION_DO_NAME));
+        const epochRes = await stub.fetch(new Request('https://admin-do.internal/epoch'));
         if (epochRes.ok) {
           const epochData: any = await epochRes.json().catch(() => ({}));
           if (typeof epochData?.epoch === 'number') {
@@ -162,19 +164,47 @@ export default {
         idleSeconds: body?.idleSeconds
       });
       if (env.ADMIN_SESSION_DO && typeof env.ADMIN_SESSION_DO.idFromName === 'function') {
-        const stub = env.ADMIN_SESSION_DO.get(env.ADMIN_SESSION_DO.idFromName('global-admin-session-do'));
-        await stub.fetch('https://admin-do.internal/session/create', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            sessionId: session.id,
-            userId: session.userId,
-            username: session.username,
-            role: session.role,
-            ttlSeconds: body?.ttlSeconds,
-            idleSeconds: body?.idleSeconds
-          })
-        });
+        try {
+          const stub = env.ADMIN_SESSION_DO.get(env.ADMIN_SESSION_DO.idFromName(ADMIN_SESSION_DO_NAME));
+          const doCreateRes = await stub.fetch(
+            new Request('https://admin-do.internal/session/create', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                sessionId: session.id,
+                userId: session.userId,
+                username: session.username,
+                role: session.role,
+                ttlSeconds: body?.ttlSeconds,
+                idleSeconds: body?.idleSeconds,
+                freshAuthAtMs: Date.parse(session.freshAuthAt) || Date.now()
+              })
+            })
+          );
+          if (!doCreateRes.ok) {
+            await env.DB
+              .prepare("UPDATE admin_do_sessions SET revoked = 1, revoked_at = ?, revoked_reason = 'Rolled back: AdminSessionDO create failed' WHERE id = ?")
+              .bind(new Date().toISOString(), session.id)
+              .run()
+              .catch(() => null);
+            return jsonRes({
+              success: false,
+              errorCode: 'ADMIN_SESSION_DO_CREATE_FAILED',
+              error: 'Failed to persist Admin Durable Session inside AdminSessionDO.'
+            }, 503);
+          }
+        } catch {
+          await env.DB
+            .prepare("UPDATE admin_do_sessions SET revoked = 1, revoked_at = ?, revoked_reason = 'Rolled back: AdminSessionDO unreachable' WHERE id = ?")
+            .bind(new Date().toISOString(), session.id)
+            .run()
+            .catch(() => null);
+          return jsonRes({
+            success: false,
+            errorCode: 'ADMIN_SESSION_DO_CREATE_FAILED',
+            error: 'Failed to persist Admin Durable Session inside AdminSessionDO.'
+          }, 503);
+        }
       }
       return jsonRes({ success: true, session });
     }
@@ -184,6 +214,56 @@ export default {
       const sessionId = String(body?.sessionId || request.headers.get('X-Admin-Session-ID') || '').trim();
       if (!sessionId) {
         return jsonRes({ success: false, error: 'sessionId is required.' }, 400);
+      }
+      if (env.ADMIN_SESSION_DO && typeof env.ADMIN_SESSION_DO.idFromName === 'function') {
+        try {
+          const stub = env.ADMIN_SESSION_DO.get(env.ADMIN_SESSION_DO.idFromName(ADMIN_SESSION_DO_NAME));
+          const doVerifyRes = await stub.fetch(
+            new Request('https://admin-do.internal/session/verify', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                sessionId,
+                requireFreshAuth: Boolean(body?.requireFreshAuth),
+                freshAuthMaxAgeSeconds: body?.freshAuthMaxAgeSeconds
+              })
+            })
+          );
+          const doVerifyData: any = await doVerifyRes.json().catch(() => ({}));
+          if (!doVerifyRes.ok || !doVerifyData?.valid) {
+            const reason = String(doVerifyData?.reason || '');
+            const errorCode =
+              reason === 'NOT_FOUND'
+                ? 'ADMIN_SESSION_NOT_FOUND'
+                : reason === 'EPOCH_BUMPED'
+                ? 'ADMIN_SESSION_EPOCH_INVALIDATED'
+                : reason === 'FRESH_AUTH_REQUIRED'
+                ? 'ADMIN_STEP_UP_REQUIRED'
+                : 'ADMIN_SESSION_REVOKED';
+            const errorMsg =
+              reason === 'NOT_FOUND'
+                ? 'Admin Durable Session not found or never issued.'
+                : reason === 'FRESH_AUTH_REQUIRED'
+                ? 'Fresh step-up verification required within the last 5 minutes.'
+                : 'Admin Durable Session revoked or expired.';
+            return jsonRes(
+              {
+                success: false,
+                revoked: reason !== 'FRESH_AUTH_REQUIRED',
+                errorCode,
+                error: errorMsg,
+                currentEpoch: Number(doVerifyData?.epoch || authoritativeEpoch)
+              },
+              doVerifyRes.status >= 400 ? doVerifyRes.status : 401
+            );
+          }
+        } catch {
+          return jsonRes({
+            success: false,
+            errorCode: 'ADMIN_SESSION_DO_UNAVAILABLE',
+            error: 'Authoritative AdminSessionDO unavailable (fail-closed).'
+          }, 503);
+        }
       }
       const check = await AdminSessionManager.verifyAndTouchSession({
         db: env.DB,
@@ -209,12 +289,29 @@ export default {
         ipAddress: sourceIp
       });
       if (env.ADMIN_SESSION_DO && typeof env.ADMIN_SESSION_DO.idFromName === 'function') {
-        const stub = env.ADMIN_SESSION_DO.get(env.ADMIN_SESSION_DO.idFromName('global-admin-session-do'));
-        await stub.fetch('https://admin-do.internal/session/revoke', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sessionId: targetId, reason: body?.reason })
-        });
+        try {
+          const stub = env.ADMIN_SESSION_DO.get(env.ADMIN_SESSION_DO.idFromName(ADMIN_SESSION_DO_NAME));
+          const doRevRes = await stub.fetch(
+            new Request('https://admin-do.internal/session/revoke', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ sessionId: targetId, reason: body?.reason })
+            })
+          );
+          if (!doRevRes.ok) {
+            return jsonRes({
+              success: false,
+              errorCode: 'ADMIN_SESSION_DO_UNAVAILABLE',
+              error: 'Authoritative AdminSessionDO unavailable during session revocation (fail-closed).'
+            }, 503);
+          }
+        } catch {
+          return jsonRes({
+            success: false,
+            errorCode: 'ADMIN_SESSION_DO_UNAVAILABLE',
+            error: 'Authoritative AdminSessionDO unavailable during session revocation (fail-closed).'
+          }, 503);
+        }
       }
       return jsonRes(out);
     }
@@ -228,12 +325,29 @@ export default {
         ipAddress: sourceIp
       });
       if (env.ADMIN_SESSION_DO && typeof env.ADMIN_SESSION_DO.idFromName === 'function') {
-        const stub = env.ADMIN_SESSION_DO.get(env.ADMIN_SESSION_DO.idFromName('global-admin-session-do'));
-        await stub.fetch('https://admin-do.internal/panic', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ newEpoch: out.newEpoch })
-        });
+        try {
+          const stub = env.ADMIN_SESSION_DO.get(env.ADMIN_SESSION_DO.idFromName(ADMIN_SESSION_DO_NAME));
+          const doPanicRes = await stub.fetch(
+            new Request('https://admin-do.internal/panic', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ newEpoch: out.newEpoch })
+            })
+          );
+          if (!doPanicRes.ok) {
+            return jsonRes({
+              success: false,
+              errorCode: 'ADMIN_SESSION_DO_UNAVAILABLE',
+              error: 'Authoritative AdminSessionDO unavailable during panic revocation (fail-closed).'
+            }, 503);
+          }
+        } catch {
+          return jsonRes({
+            success: false,
+            errorCode: 'ADMIN_SESSION_DO_UNAVAILABLE',
+            error: 'Authoritative AdminSessionDO unavailable during panic revocation (fail-closed).'
+          }, 503);
+        }
       }
       return jsonRes(out);
     }
@@ -275,5 +389,12 @@ export default {
     }
 
     return jsonRes({ success: false, error: 'Admin endpoint not found.' }, 404);
+    } catch (err: any) {
+      return jsonRes({
+        success: false,
+        errorCode: 'ADMIN_SESSION_DO_UNAVAILABLE',
+        error: err?.message ? `Admin Worker failure (fail-closed): ${String(err.message).slice(0, 120)}` : 'Admin Worker unavailable (fail-closed).'
+      }, 503);
+    }
   }
 };

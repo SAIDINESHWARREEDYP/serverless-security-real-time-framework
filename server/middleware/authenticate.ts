@@ -307,7 +307,8 @@ export async function authenticateMiddleware(req: Request, res: Response, next: 
 
   // 5. Emergency Global Perimeter Lockdown Check
   const policy = policyRepository.getPolicy();
-  if (policy.globalLockdown && user.role !== 'Admin') {
+  const isAdminRole = ['Admin', 'Super Administrator', 'Security Administrator'].includes(user.role);
+  if (policy.globalLockdown && !isAdminRole) {
     const latencyMs = Number((performance.now() - timerStart).toFixed(3));
     res.setHeader('X-Verification-Latency-MS', latencyMs.toString());
 

@@ -627,7 +627,9 @@ async function runTests() {
       auditRepository.record(rec);
     }
 
-    const overviewRes: any = await (await originalFetch(`${baseUrl}/api/system/overview`)).json();
+    const overviewRes: any = await (await originalFetch(`${baseUrl}/api/system/overview`, {
+      headers: { Authorization: `Bearer ${adminToken}` }
+    })).json();
     assert.strictEqual(overviewRes.logs.length, 11);
     assert.strictEqual(overviewRes.stats.blockedCount, 6);
     assert.strictEqual(overviewRes.stats.allowedCount, 5);
@@ -641,12 +643,16 @@ async function runTests() {
 
     // Check zero-latency fallback removal on an empty ledger
     auditRepository.clear();
-    const emptyOverview: any = await (await originalFetch(`${baseUrl}/api/system/overview`)).json();
+    const emptyOverview: any = await (await originalFetch(`${baseUrl}/api/system/overview`, {
+      headers: { Authorization: `Bearer ${adminToken}` }
+    })).json();
     assert.strictEqual(emptyOverview.stats.avgVerificationLatencyMs, 0, 'Empty ledger must report 0 latency (no synthetic 0.38ms fallback)');
 
     // Re-seed exact deterministic rows for UI + model verification
     for (const rec of hmRecords) auditRepository.record(rec);
-    const liveOverview: any = await (await originalFetch(`${baseUrl}/api/system/overview`)).json();
+    const liveOverview: any = await (await originalFetch(`${baseUrl}/api/system/overview`, {
+      headers: { Authorization: `Bearer ${adminToken}` }
+    })).json();
 
     const model = buildHeatmapModel({
       logs: liveOverview.logs,
@@ -921,63 +927,68 @@ async function runTests() {
       });
       return React.createElement('span', null, hookState.connectionStatus);
     };
+    setActiveAuthToken(adminToken);
     const hookRoot = createRoot(sseHookDiv as any);
-    await React.act(async () => { hookRoot.render(React.createElement(Probe)); });
+    try {
+      await React.act(async () => { hookRoot.render(React.createElement(Probe)); });
 
-    // Open + CONNECTED handshake establishes cursor at id=1000
-    await React.act(async () => {
-      fakeSources[0].onopen?.();
-      fakeSources[0].onmessage?.({
-        data: JSON.stringify({ type: 'CONNECTED', latestAuditId: 1000, timestamp: new Date().toISOString() })
+      // Open + CONNECTED handshake establishes cursor at id=1000
+      await React.act(async () => {
+        fakeSources[0].onopen?.();
+        fakeSources[0].onmessage?.({
+          data: JSON.stringify({ type: 'CONNECTED', latestAuditId: 1000, timestamp: new Date().toISOString() })
+        });
       });
-    });
-    assert.strictEqual(hookState.connectionStatus, 'LIVE_STREAMING');
+      assert.strictEqual(hookState.connectionStatus, 'LIVE_STREAMING');
 
-    // Duplicate SSE event id=1001 delivered once
-    const sseEv1001 = JSON.stringify({
-      type: 'NEW_INVOCATION',
-      timestamp: '2026-11-23T10:00:00Z',
-      data: { id: 1001, timestamp: '2026-11-23T10:00:00Z', requested_function: '/api/sse_1001', username: 'u', calculated_risk: 10, status: 'ALLOWED', reason: 'ok' }
-    });
-    await React.act(async () => {
-      fakeSources[0].onmessage?.({ data: sseEv1001 });
-      fakeSources[0].onmessage?.({ data: sseEv1001 });
-    });
-    assert.strictEqual(hookLogs.length, 1);
-
-    // Outage: id=1002 occurs while SSE is down -> POLLING_FALLBACK retrieves it via /api/system/overview
-    pollSimulatedLog = {
-      id: 1002,
-      timestamp: '2026-11-23T10:01:00Z',
-      username: 'outage_actor',
-      requested_function: '/api/deployWorkerCode',
-      calculated_risk: 95,
-      status: 'BLOCKED',
-      reason: 'Captured during POLLING_FALLBACK'
-    };
-    await React.act(async () => {
-      fakeSources[0].onerror?.(new Error('network drop'));
-      await new Promise((r) => setTimeout(r, 150));
-    });
-    assert.strictEqual(hookState.connectionStatus, 'POLLING_FALLBACK');
-    assert.strictEqual(hookLogs.length, 2, 'POLLING_FALLBACK must deliver missed event #1002');
-    assert.strictEqual(hookLogs[1].id, 1002);
-
-    // Wait for reconnect -> open #2 -> even if SSE replays #1002, it must be deduplicated
-    await React.act(async () => {
-      await new Promise((r) => setTimeout(r, 3100));
-    });
-    assert.strictEqual(fakeSources.length, 2);
-    await React.act(async () => {
-      fakeSources[1].onopen?.();
-      fakeSources[1].onmessage?.({
-        data: JSON.stringify({ type: 'NEW_INVOCATION', timestamp: pollSimulatedLog.timestamp, data: pollSimulatedLog })
+      // Duplicate SSE event id=1001 delivered once
+      const sseEv1001 = JSON.stringify({
+        type: 'NEW_INVOCATION',
+        timestamp: '2026-11-23T10:00:00Z',
+        data: { id: 1001, timestamp: '2026-11-23T10:00:00Z', requested_function: '/api/sse_1001', username: 'u', calculated_risk: 10, status: 'ALLOWED', reason: 'ok' }
       });
-    });
-    assert.strictEqual(hookState.connectionStatus, 'LIVE_STREAMING');
-    assert.strictEqual(hookLogs.length, 2, 'Event delivered during POLLING_FALLBACK must not duplicate on SSE reconnect');
+      await React.act(async () => {
+        fakeSources[0].onmessage?.({ data: sseEv1001 });
+        fakeSources[0].onmessage?.({ data: sseEv1001 });
+      });
+      assert.strictEqual(hookLogs.length, 1);
 
-    await React.act(async () => { hookRoot.unmount(); });
+      // Outage: id=1002 occurs while SSE is down -> POLLING_FALLBACK retrieves it via /api/system/overview
+      pollSimulatedLog = {
+        id: 1002,
+        timestamp: '2026-11-23T10:01:00Z',
+        username: 'outage_actor',
+        requested_function: '/api/deployWorkerCode',
+        calculated_risk: 95,
+        status: 'BLOCKED',
+        reason: 'Captured during POLLING_FALLBACK'
+      };
+      await React.act(async () => {
+        fakeSources[0].onerror?.(new Error('network drop'));
+        await new Promise((r) => setTimeout(r, 150));
+      });
+      assert.strictEqual(hookState.connectionStatus, 'POLLING_FALLBACK');
+      assert.strictEqual(hookLogs.length, 2, 'POLLING_FALLBACK must deliver missed event #1002');
+      assert.strictEqual(hookLogs[1].id, 1002);
+
+      // Wait for reconnect -> open #2 -> even if SSE replays #1002, it must be deduplicated
+      await React.act(async () => {
+        await new Promise((r) => setTimeout(r, 3100));
+      });
+      assert.strictEqual(fakeSources.length, 2);
+      await React.act(async () => {
+        fakeSources[1].onopen?.();
+        fakeSources[1].onmessage?.({
+          data: JSON.stringify({ type: 'NEW_INVOCATION', timestamp: pollSimulatedLog.timestamp, data: pollSimulatedLog })
+        });
+      });
+      assert.strictEqual(hookState.connectionStatus, 'LIVE_STREAMING');
+      assert.strictEqual(hookLogs.length, 2, 'Event delivered during POLLING_FALLBACK must not duplicate on SSE reconnect');
+
+      await React.act(async () => { hookRoot.unmount(); });
+    } finally {
+      setActiveAuthToken(null);
+    }
     doc.body.removeChild(sseHookDiv);
     console.log('✔ PASS 4 (SSE Reliability): Handshake cursor, disconnect -> POLLING_FALLBACK delivery, reconnect & cross-mode deduplication verified');
 
@@ -1030,7 +1041,9 @@ async function runTests() {
       }
 
       // Overview returns up to 200 events (consistent with Express)
-      const wOverview: any = await (await worker.fetch(new Request('http://localhost/api/system/overview'), envA, ctx)).json();
+      const wOverview: any = await (await worker.fetch(new Request('http://localhost/api/system/overview', {
+        headers: { Authorization: `Bearer ${workerAdminJwt}` }
+      }), envA, ctx)).json();
       assert.strictEqual(wOverview.logs.length, 200, 'Worker /api/system/overview must return latest 200 events');
 
       // Full-ledger verify-chain passes with genesis + HMAC anchor across >200 rows
@@ -1174,7 +1187,9 @@ async function runTests() {
       const u = typeof input === 'string' && input.startsWith('/') ? `${baseUrl}${input}` : String(input);
       return originalFetch(u, init);
     }) as any;
-    const liveOverviewAfterBaseline: any = await (await originalFetch(`${baseUrl}/api/system/overview`)).json();
+    const liveOverviewAfterBaseline: any = await (await originalFetch(`${baseUrl}/api/system/overview`, {
+      headers: { Authorization: `Bearer ${adminToken}` }
+    })).json();
 
     // Non-admin role must NOT render #audit-anchor-governance
     setActiveAuthToken(devToken);

@@ -4,10 +4,26 @@ import { auditRepository } from '../repositories/audit.repository.ts';
 import { verificationService } from '../services/verification.service.ts';
 
 const ADMIN_ROLES = new Set(['Admin', 'Administrator', 'Super Administrator', 'Security Administrator']);
+const OPS_ALERT_READ_ROLES = new Set([
+  'Admin',
+  'Administrator',
+  'Super Administrator',
+  'Security Administrator',
+  'Security Analyst',
+  'Auditor'
+]);
 
 export const threatController = {
   getAlerts(req: Request, res: Response) {
-    const alerts = auditRepository.getAlerts();
+    const allAlerts = auditRepository.getAlerts();
+    const caller = req.user;
+    const isOps = Boolean(caller && OPS_ALERT_READ_ROLES.has(caller.role));
+    const alerts = isOps
+      ? allAlerts
+      : caller
+      ? allAlerts.filter((a) => String(a.username || '').toLowerCase() === caller.username.toLowerCase())
+      : [];
+
     const threats = alerts.map((a) => {
       let parsedReason = a.details || '';
       try {
@@ -30,6 +46,7 @@ export const threatController = {
 
     return res.json({
       success: true,
+      scopedToCaller: !isOps,
       totalCount: alerts.length,
       alerts,
       threats

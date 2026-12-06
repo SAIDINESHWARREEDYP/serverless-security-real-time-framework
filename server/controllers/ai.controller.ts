@@ -4,6 +4,7 @@ import { policyRepository } from '../repositories/policy.repository.ts';
 import { userRepository } from '../repositories/user.repository.ts';
 import { verificationService } from '../services/verification.service.ts';
 import { aiSecurityService, AiConfigError, AiUpstreamError } from '../services/aiSecurity.service.ts';
+import { redactSensitiveAuthText } from '../../src/utils/gmailOAuthCrypto.ts';
 
 const MAX_AI_PAYLOAD_LENGTH = 16000;
 
@@ -34,20 +35,20 @@ function sendAiError(res: Response, err: any) {
       success: false,
       errorCode: err.code,
       configured: false,
-      error: err.message
+      error: redactSensitiveAuthText(err.message)
     });
   }
   if (err instanceof AiUpstreamError) {
     return res.status(err.statusCode).json({
       success: false,
       errorCode: err.code,
-      error: err.message
+      error: redactSensitiveAuthText(err.message)
     });
   }
   return res.status(500).json({
     success: false,
     errorCode: 'AI_INTERNAL_ERROR',
-    error: err?.message || 'Unexpected AI security service failure'
+    error: redactSensitiveAuthText(err?.message || 'Unexpected AI security service failure')
   });
 }
 
@@ -198,7 +199,7 @@ export const aiController = {
       res.end();
     } catch (err: any) {
       writeEvent('error', {
-        error: err?.message || 'Gemini triage stream failed',
+        error: redactSensitiveAuthText(err?.message || 'Gemini triage stream failed'),
         errorCode: err?.code || 'GEMINI_UPSTREAM_ERROR'
       });
       res.end();

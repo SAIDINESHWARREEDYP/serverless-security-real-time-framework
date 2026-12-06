@@ -15,17 +15,19 @@
 | Worker Email Delivery Log Constraint & SSE Stream Parity | `src/worker.ts`, `server/routes/v1/realtime.routes.ts`, `server/routes/index.ts` | 8347, 405, 42–90 | Worker `EMAIL_REQUEST_APPROVED` / `EMAIL_REQUEST_REJECTED` review emails hit SQLite `CHECK constraint failed` on `email_delivery_records.purpose`, Express SSE lacked sensitive-key stripping, and Worker lacked `/api/v1/realtime/stream`. | Medium | Fixed | Mapped approval/rejection log purposes to `OWNERSHIP_VERIFICATION`, added `sanitizeRealtimeEventPayload` + monotonic SSE `id:` frames on Express, and added Worker `/api/v1/realtime/stream` and `/api/realtime/stream` SSE endpoints. |
 | Flat SSE Reconnect Delay Under Edge Instability | `src/hooks/useRealtimeMonitor.ts` | 18–395 | SSE error recovery retried on a static delay without exponential backoff, active jitter, network `online`/`offline` listeners, or `sinceId` cursor continuity. | Low | Fixed | Added `computeExponentialBackoffDelay` (`2.5s -> 5s -> 10s -> 20s -> 30s` with active default `±20%` jitter), constructor error recovery, `online`/`offline` tracking, `sinceId` cursor resumption, and `reconnectNow()`. |
 | Premature OAuth Connected State & Placeholder Client ID | `src/utils/gmailOAuthCrypto.ts`, `server/services/gmailOAuth.service.ts`, `server/services/emailDelivery.service.ts`, `src/worker.ts`, `src/components/AdminCommandCenter.tsx` | 309–335, 59–279, 7583–7695 | Unverified `GMAIL_REFRESH_TOKEN`, placeholder `GMAIL_CLIENT_ID` values, or malformed redirect URI env strings could surface false `CONNECTED` status or invalid `oauthClientId`/`callbackUrl` metadata. | Medium | Fixed | Added `isValidGoogleOAuthClientId` (`.apps.googleusercontent.com`), HTTP(S) URL validation in `getConfiguredGmailRedirectUri`, removed false `CONNECTED` fallback prior to DB OAuth callback storage, and exposed non-secret `missingOrInvalidConfig` diagnostics. |
+| User Record IDOR, Alert Ack RBAC, Operational Log Scoping & Status Revocation | `server/controllers/user.controller.ts`, `server/routes/v1/threat.routes.ts`, `server/routes/index.ts`, `server/middleware/authenticate.ts`, `src/utils/securityAudit.ts` | 26–44, 139–147, 8–14, 635–658, 1571–1605 | Any authenticated user could read another principal via `GET /api/v1/users/:id` or acknowledge alerts via `POST /api/v1/security/alerts/:id/ack`, operational log aliases returned unscoped logs to Developers, and `PATCH /api/system/users/:username` / `rejectUser` did not trigger immediate session revocation. | High | Fixed | Restricted `getUserById` to account owner or SecOps/Admin roles (`403`), enforced SecOps/Admin RBAC on alert acknowledgement (`403`), scoped `/api/viewAuditEvents` and `/api/viewSecurityLogs` to the caller for non-OPS roles, enforced immediate session revocation on `rejectUser` and `PATCH` status transitions, aligned `globalLockdown` admin roles, omitted error trace strings on `/api/system/security-report`, and added portable Web Crypto `src/utils/securityAudit.ts`. |
+| OAuth Callback Normalization, Strict `/api/*` JSON Guard & Alert Feed Scoping | `src/utils/gmailOAuthCrypto.ts`, `src/components/AdminCommandCenter.tsx`, `server.ts`, `server/routes/index.ts`, `server/services/gmailOAuth.service.ts`, `src/worker.ts`, `server/controllers/threat.controller.ts` | 484–605, 335–350, 107–168, 968–1198, 554–585, 4016–4138, 6–55 | Inadvertently copied `"Copy"` button text onto the callback URL could trigger 404 mismatches on `/api/oauth/gmail/callback`, raw `code` strings could retain trailing whitespace/suffixes, `/api/*` fallback paths lacked pre-SPA HTML prevention headers, and `GET /api/v1/security/alerts` returned cross-user alerts to non-SecOps callers. | Medium | Fixed | Added `normalizeExactGmailRedirectUri` for strict clipboard copying (`.../api/oauth/gmail/callback`), added callback suffix/code sanitization and final callback URL format validation in Express & Worker, added explicit non-HTML `/api/*` JSON 404 guards before `vite.middlewares` and static fallbacks plus non-secret debug logging on `/api/system/email-requests`, and scoped `/api/v1/security/alerts` to caller username for non-OPS roles. |
 
 ### Safeguards Verified
 | Area | File | How It's Protected |
 |---|---|---|
 | AES-256-GCM Credential Storage & Rotation | `src/utils/gmailOAuthCrypto.ts`, `server/services/gmailOAuth.service.ts`, `src/worker.ts` | Strict 32-byte keys validated fail-closed (`503`), CSPRNG 12-byte nonces per encryption, GCM tag authentication rejecting tampered ciphertext (`GMAIL_CIPHER_TAMPERED`), zero plaintext refresh/access tokens in D1 or API responses, and non-destructive `k1` -> `k2` rotation. |
-| OAuth CSRF State & Identity Pinning | `server/services/gmailOAuth.service.ts`, `src/worker.ts`, `migrations/0010_gmail_oauth_sender.sql` | 32-byte CSPRNG URL-safe state bound to `admin_user_id`, 10-minute expiration, atomic CAS single-use consumption (`409` on replay, `410` on expiry), exact redirect URI match, `email_verified=true` check, `saidineshreddyp255@gmail.com` pinning, `google_sub` consistency, and remote token revocation on rejection. |
+| OAuth CSRF State & Identity Pinning | `server/services/gmailOAuth.service.ts`, `src/worker.ts`, `migrations/0010_gmail_oauth_sender.sql`, `migrations/0011_gmail_oauth_browser_binding.sql` | 32-byte CSPRNG URL-safe state bound to `admin_user_id` + `HttpOnly` `gmail_oauth_binding` browser cookie (SHA-256 `browser_binding_hash` verified timing-safely prior to code exchange), 10-minute expiration, atomic CAS single-use consumption (`409` on replay, `410` on expiry), exact redirect URI match, `email_verified=true` check, `saidineshreddyp255@gmail.com` pinning, `google_sub` consistency, and remote token revocation on rejection. |
 | API Keys & Server Secrets | `server/config/env.ts`, `src/worker.ts`, `.env.example` | Server secrets (`RESEND_API_KEY`, `EMAIL_FROM`, `ADMIN_LOGIN_SECRET`, `JWT_SECRET`, `AUDIT_ANCHOR_KEY`, `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_TOKEN_ENCRYPTION_KEY`) reside strictly server-side and never leak in `dist/assets/*.js`, API responses, SSE, or logs. |
 | Admin-Only Secret Code Auth & RBAC | `server/services/auth.service.ts`, `src/worker.ts` | Restricted strictly to `secops_admin` (`403` for all other accounts), verified with SHA-256 constant-time comparison, fail-closed (`503`) if unconfigured or `< 12` chars, rate-limited with `429` lockout after 5 failures, and never stored in DB or browser storage. |
 | Persistent Revocation Epoch & DO Controls | `src/durableObjects/AdminSessionDO.ts`, `server/middleware/authenticate.ts`, `src/worker.ts` | Persistent `global_revocation_epoch` hydrated via `blockConcurrencyWhile`, alarm-driven pruning, instant `4001` WebSocket closure on panic revocation, and fail-closed `401` rejection before and prior to protected pipeline execution. |
 | Service Binding Isolation | `src/services/adminWorkerClient.ts`, `src/adminWorkerEntry.ts`, `wrangler.jsonc` | Strict method/path allowlisting, traversal/smuggling blocking, spoofable header stripping, 256 KB body ceiling, 8 s timeout, and fail-closed `503` when `ADMIN_WORKER` binding is absent. |
-| Database Queries & Audit Ledger | `server/db.ts`, `migrations/0001`–`0010`, `server/repositories/*` | Parameterized SQLite/D1 queries across all routes and append-only SHA-256 hash-chained audit records with HMAC anchor verification. |
+| Database Queries & Audit Ledger | `server/db.ts`, `migrations/0001`–`0011`, `server/repositories/*`, `src/utils/securityAudit.ts`, `server/utils/auditSessionDiagnostics.ts` | Parameterized SQLite/D1 queries across all routes, append-only SHA-256 hash-chained audit records with HMAC anchor verification, and portable read-only legacy/session diagnostics. |
 
 ## PoC Verification
 
@@ -78,4 +80,75 @@ Enforced exact 32-byte AES-256-GCM keys with no fallbacks, added `v2:<keyId>` ro
 
 #### Conclusion
 **Fix Verified** - AES-256-GCM encryption, OAuth CSRF/scope/identity binding, `secops_admin`-only RBAC, origin-restricted popup messaging, and Express/Worker SSE parity all pass automated verification.
+
+---
+
+### Post-Audit RBAC, IDOR Prevention, Audit Scoping & Session Revocation Hardening
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Cross-User Record Access, Missing Alert-Ack Role Guard, Unscoped Operational Audit Aliases & Incomplete Status Revocation |
+| Impact | High |
+| Affected Files | `server/controllers/user.controller.ts`, `server/routes/v1/threat.routes.ts`, `server/routes/index.ts`, `server/middleware/authenticate.ts`, `src/utils/securityAudit.ts` |
+| Test Scenario | Run `test/security-remediation-and-architecture-ui.test.ts` (`PASS 4b` & `PASS 7`) attempting `GET /api/v1/users/secops_admin` and `POST /api/v1/security/alerts/:id/ack` as a `Developer`, calling `/api/viewSecurityLogs`, suspending via `PATCH /api/system/users/:username`, and executing `analyzeLegacyAuditIntegrity` + `auditTestSessionSecurity`. |
+
+#### How It Was Fixed
+Added ownership/SecOps authorization inside `userController.getUserById`, added `requireRole` to `POST /api/v1/security/alerts/:id/ack`, scoped `/api/viewAuditEvents` and `/api/viewSecurityLogs` to caller identity for non-OPS roles, triggered immediate `sessionRepository.revoke(...)` on `rejectUser` and `PATCH /api/system/users/:username`, aligned admin lockdown exemptions, and introduced `src/utils/securityAudit.ts`.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Non-admin `Developer` requests `GET /api/v1/users/secops_admin`. | **Blocked (`403 Forbidden`) by owner/SecOps guard in `userController.getUserById`** |
+| 2 | Non-SecOps `Developer` requests `POST /api/v1/security/alerts/alt_test_1/ack`. | **Blocked (`403 Forbidden`) by `requireRole(...)` in `threat.routes.ts`** |
+| 3 | `Developer` invokes `POST /api/viewSecurityLogs`; Admin updates user to `SUSPENDED` via `PATCH /api/system/users/:username`. | **Logs scoped strictly to caller; old token immediately fails (`401`/`403`)** |
+| 4 | `analyzeLegacyAuditIntegrity` & `auditTestSessionSecurity` inspect legacy `NULL`-hash rows and `active_sessions`. | **Prospective hashes computed read-only; gaps & unrevoked test sessions flagged** |
+
+#### Conclusion
+**Fix Verified** - Cross-user IDOR, unprivileged alert acknowledgement, unscoped operational log reads, incomplete suspension revocation, and read-only audit/session diagnostics all pass automated verification.
+
+---
+
+### OAuth Callback Canonicalization, Strict `/api/*` JSON Routing & Scoped Alert Feeds
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Callback URL/Code Copy Corruption, Pre-SPA `/api/*` Fallback Protection & Cross-User Alert Exposure |
+| Impact | Medium |
+| Affected Files | `src/utils/gmailOAuthCrypto.ts`, `src/components/AdminCommandCenter.tsx`, `server.ts`, `server/routes/index.ts`, `server/services/gmailOAuth.service.ts`, `src/worker.ts`, `server/controllers/threat.controller.ts` |
+| Test Scenario | Run `test/email-governance-oauth-repair.test.ts` (`PASS 9`) plus live HTTP curl verification across `/api/oauth/gmail/callbackCopy`, `/api/system/email-requests`, `/api/system/nonexistent-endpoint`, and `/api/v1/security/alerts`. |
+
+#### How It Was Fixed
+Implemented `normalizeExactGmailRedirectUri`, `isGmailCallbackPathWithOptionalSuffix`, `validateFinalGmailCallbackUrl`, and `sanitizeOAuthAuthorizationCode` so frontend copying strictly yields `${origin}/api/oauth/gmail/callback`, while Express and Worker accept inadvertent trailing `Copy`/slash suffixes on the HTTP callback route, strip/validate `code`, and still fail closed (`503`/`400 GMAIL_REDIRECT_URI_INVALID`) when environment variables themselves are malformed. Placed explicit `/api/*` JSON 404 guards before `vite.middlewares` and static SPA fallbacks, added allowlisted status filtering with non-secret debug telemetry on `GET /api/system/email-requests`, and scoped `GET /api/v1/security/alerts` to caller ownership for non-SecOps roles.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Admin clicks Copy on redirect URI in `AdminCommandCenter.tsx`. | **Copies exact `${origin}/api/oauth/gmail/callback` cleanly** |
+| 2 | Request arrives at `/api/oauth/gmail/callbackCopy?code=...%20Copy%20&state=...` with valid binding cookie & state. | **Handled & validated cleanly on Express & Worker (`200`), while malformed env `GOOGLE_OAUTH_REDIRECT_URI` fails closed (`503`/`400`)** |
+| 3 | Client fetches `/api/system/email-requests?status=ALL`, `/api/system/email-requests?status=BOGUS`, or unknown `/api/*` paths. | **Always returns `Content-Type: application/json; charset=utf-8` (`200` / `400` / `404`), never HTML SPA** |
+| 4 | Non-OPS `Developer` requests `GET /api/v1/security/alerts`. | **Scoped strictly to caller identity (`scopedToCaller: true`)** |
+
+#### Conclusion
+**Fix Verified** - Canonical OAuth callback URL copying/parsing, non-HTML `/api/*` JSON responses, and scoped alert access are verified in automated tests and live server checks.
+
+---
+
+### Final Closure — Single-Segment `/api/*` Routing Parity, Strict JSON API Guards & Cross-Platform Activation CLI
+
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Unknown Single-Segment `/api/*` 401/Audit Pollution, API HTML Prevention & Deployment Automation |
+| Impact | Medium (clean JSON 404 consistency + safe operator activation workflow) |
+| Affected Files | `server.ts`, `server/routes/index.ts`, `src/worker.ts`, `scripts/automation/*.ts`, `package.json`, `FINAL_*.md`, `GMAIL_OAUTH_SETUP.md`, `CLOUDFLARE_PRODUCTION_SETUP.md`, `test/final-automation-and-closure.test.ts` |
+| Test Scenario | Run `test/final-automation-and-closure.test.ts` plus `npm test` (18/18 suites), `npm run final:preflight -- --skip-tests --offline`, `npm run deploy:final -- --dry-run --skip-tests`, and live port `3000` curl verification. |
+
+#### How It Was Fixed
+Added an active operational slug whitelist check (`isRegisteredOperationalRoute` in `server/routes/index.ts` and `isWorkerOperationalTarget` in `src/worker.ts`) so unknown single-segment routes like `/api/does-not-exist` fall through cleanly to structured JSON `404 API_ROUTE_NOT_FOUND` without hitting auth middleware or polluting `audit_events`, while real registered endpoints (`/api/getDashboardMetrics`, `/api/v1/verify/invoke`, active DB function slugs, and `X-Simulate-Fault`) preserve strict authentication (`401`/`200`). Enforced default `Content-Type: application/json; charset=utf-8` and an anti-HTML wrapper on `/api/*` in `server.ts`. Added 8 cross-platform Node/TypeScript automation CLIs (`final:preflight`, `final:gmail-check`, `final:cloudflare-check`, `final:backup`, `deploy:final`, `final:verify`, `final:activate`) and 4 deployment/OAuth setup guides.
+
+#### Conclusion
+**Fix Verified** - All 18 automated test suites (`npm test`), `tsc --noEmit`, `npm run build`, Worker ESM bundling, offline automation dry-runs, and live Express JSON 404 checks passed with zero unauthorized mutation of historical SQLite records.
+
 

@@ -4,11 +4,11 @@
  * Admin Approval Workflow for Password and Username Change Requests, and SQLite Persistence.
  */
 
-import { userRepository } from '../server/repositories/user.repository.ts';
-import { passwordRequestRepository } from '../server/repositories/password-request.repository.ts';
-import { usernameRequestRepository } from '../server/repositories/username-request.repository.ts';
-import { verifyPassword } from '../server/utils/crypto.ts';
-import { db } from '../server/db.ts';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+
+const tmpDbPath = `/tmp/test_identity_gov_${Date.now()}_${crypto.randomBytes(3).toString('hex')}.sqlite`;
+process.env.SECURITY_DB_PATH = tmpDbPath;
 
 interface TestResult {
   name: string;
@@ -30,6 +30,12 @@ async function runTestSuite() {
   console.log('================================================================');
   console.log('STARTING IDENTITY & CREDENTIAL WORKFLOW TEST SUITE');
   console.log('================================================================\n');
+
+  const { userRepository } = await import('../server/repositories/user.repository.ts');
+  const { passwordRequestRepository } = await import('../server/repositories/password-request.repository.ts');
+  const { usernameRequestRepository } = await import('../server/repositories/username-request.repository.ts');
+  const { verifyPassword } = await import('../server/utils/crypto.ts');
+  const { db } = await import('../server/db.ts');
 
   const cleanupUserIds: string[] = [];
   const cleanupPasswordReqIds: string[] = [];
@@ -186,17 +192,11 @@ async function runTestSuite() {
       assert(false, '4. Username Collision Prevention & Conflict Detection', err.message);
     }
   } finally {
-    for (const id of cleanupPasswordReqIds) {
-      try { db.prepare('DELETE FROM password_change_requests WHERE id = ?').bind(id).run(); } catch { /* ignore */ }
-    }
-    for (const id of cleanupUsernameReqIds) {
-      try { db.prepare('DELETE FROM username_change_requests WHERE id = ?').bind(id).run(); } catch { /* ignore */ }
-    }
-    for (const uname of cleanupUsernames) {
-      try { db.prepare('DELETE FROM audit_events WHERE username = ?').bind(uname).run(); } catch { /* ignore */ }
-    }
-    for (const uid of cleanupUserIds) {
-      try { db.prepare('DELETE FROM users WHERE id = ?').bind(uid).run(); } catch { /* ignore */ }
+    try { db.close(); } catch { /* ignore */ }
+    for (const ext of ['', '-wal', '-shm']) {
+      try {
+        if (fs.existsSync(`${tmpDbPath}${ext}`)) fs.unlinkSync(`${tmpDbPath}${ext}`);
+      } catch { /* ignore */ }
     }
   }
 

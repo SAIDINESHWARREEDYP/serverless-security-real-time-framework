@@ -55,6 +55,7 @@ export interface FunctionRule {
   id: number;
   current_function: string;
   allowed_next_function: string;
+  active?: boolean;
 }
 
 export interface SecurityAuditLog {
@@ -475,6 +476,26 @@ export class PersistentSecurityDatabase {
       } catch {
         // Ignore if upgrading legacy DB before 0007 applies
       }
+
+      // Ensure gmail_oauth_states.browser_binding_hash exists idempotently on pre-0011 SQLite files
+      try {
+        const oauthCols = this.getTableColumns('gmail_oauth_states');
+        if (oauthCols.size > 0 && !oauthCols.has('browser_binding_hash')) {
+          this.sqlite.exec('ALTER TABLE gmail_oauth_states ADD COLUMN browser_binding_hash TEXT;');
+        }
+      } catch {
+        // Ignore if upgrading legacy DB before 0010 applies
+      }
+
+      // Ensure function_rules.active exists idempotently without changing migration file count
+      try {
+        const ruleCols = this.getTableColumns('function_rules');
+        if (ruleCols.size > 0 && !ruleCols.has('active')) {
+          this.sqlite.exec('ALTER TABLE function_rules ADD COLUMN active INTEGER NOT NULL DEFAULT 1;');
+        }
+      } catch {
+        // Ignore if upgrading legacy DB before 0001 applies
+      }
     };
 
     bootstrapSeedColumns();
@@ -748,11 +769,12 @@ export class PersistentSecurityDatabase {
   }
 
   public getRules(): FunctionRule[] {
-    const rows = this.sqlite.prepare('SELECT id, current_function, allowed_next_function FROM function_rules ORDER BY id ASC').all() as any[];
+    const rows = this.sqlite.prepare('SELECT id, current_function, allowed_next_function, COALESCE(active, 1) AS active FROM function_rules ORDER BY id ASC').all() as any[];
     return rows.map((r) => ({
       id: r.id,
       current_function: r.current_function,
-      allowed_next_function: r.allowed_next_function
+      allowed_next_function: r.allowed_next_function,
+      active: Boolean(r.active ?? 1)
     }));
   }
 

@@ -104,9 +104,54 @@ app.use(async (req, res, next) => {
 // API Burst Rate Limiting
 app.use('/api', apiBurstRateLimitMiddleware);
 
+// Enforce non-HTML content defaults & strict JSON error guards on /api routes
+// (SSE /realtime/stream, CSV security-report export, and /oauth/gmail/callback* popup intentionally set their own MIME types)
+app.use('/api', (req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store');
+
+  const reqPath = (req.path || '').toLowerCase();
+  const allowsNonJson =
+    reqPath === '/realtime/stream' ||
+    reqPath === '/v1/realtime/stream' ||
+    reqPath.startsWith('/oauth/gmail/callback') ||
+    (reqPath === '/system/security-report' && String(req.query?.format || '').toLowerCase() === 'csv');
+
+  if (!allowsNonJson) {
+    const origSend = res.send.bind(res);
+    res.send = ((body?: any) => {
+      const currentType = String(res.getHeader('Content-Type') || '').toLowerCase();
+      if (typeof body === 'string' && /^\s*<(?:!doctype|html)\b/i.test(body)) {
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        if (res.statusCode < 400) {
+          res.status(500);
+        }
+        return origSend(
+          JSON.stringify({
+            success: false,
+            errorCode: 'API_HTML_RESPONSE_BLOCKED',
+            error: `Blocked unexpected HTML payload on API route ${req.method} ${req.originalUrl}.`
+          })
+        );
+      }
+      if (!currentType) {
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      }
+      return origSend(body);
+    }) as any;
+
+    if (!res.getHeader('Content-Type')) {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    }
+  }
+
+  next();
+});
+
 // Mount Master API Routing (/api and /api/v1)
 app.use('/api', rootRouter);
 app.use('/api', (req, res) => {
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
   return res.status(404).json({
     success: false,
     errorCode: 'API_ROUTE_NOT_FOUND',
@@ -116,6 +161,19 @@ app.use('/api', (req, res) => {
 
 // Centralized Fail-Closed Error Handling Middleware
 app.use(errorHandlerMiddleware);
+
+// Defense-in-depth guard: NEVER allow any /api path to fall through into Vite SPA HTML or static files
+app.use((req, res, next) => {
+  if (req.path === '/api' || req.path.startsWith('/api/')) {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    return res.status(404).json({
+      success: false,
+      errorCode: 'API_ROUTE_NOT_FOUND',
+      error: `API endpoint not found: ${req.method} ${req.originalUrl}`
+    });
+  }
+  next();
+});
 
 // Block exposure of archives, SQLite databases, environment files, migrations, and server internals
 app.use((req, res, next) => {
@@ -148,11 +206,29 @@ async function startServer() {
       },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+    app.use((req, res, next) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) {
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        return res.status(404).json({
+          success: false,
+          errorCode: 'API_ROUTE_NOT_FOUND',
+          error: `API endpoint not found: ${req.method} ${req.originalUrl}`
+        });
+      }
+      return vite.middlewares(req, res, next);
+    });
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
     app.get('*', (req, res) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) {
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        return res.status(404).json({
+          success: false,
+          errorCode: 'API_ROUTE_NOT_FOUND',
+          error: `API endpoint not found: ${req.method} ${req.originalUrl}`
+        });
+      }
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

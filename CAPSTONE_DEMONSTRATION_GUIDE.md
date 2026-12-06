@@ -22,7 +22,7 @@ This guide provides the exact demonstration flow for final-year evaluators, thes
 2. Click **"Execute `/api/getDashboardMetrics`"**.
 3. Observe the verification result:
    - Status: `ALLOWED`
-   - In-Line Verification Latency: $\approx 1.2\text{ ms}$ (displayed in terminal log and HTTP header `X-Verification-Latency-MS`).
+   - In-Line Verification Latency: `~1.86 ms` p50 / `~2.28 ms` mean gateway header (`X-Verification-Latency-MS`), or `~5.17 ms` p50 full HTTP round-trip.
 4. Click on the resulting entry in the **Audit Log Stream** to open the **15-Step Pipeline Trace Viewer**.
 5. Walk the evaluators through each of the 15 distinct steps:
    - Step 1: Payload sanity check

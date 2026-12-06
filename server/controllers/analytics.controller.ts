@@ -6,7 +6,7 @@ import { db } from '../db.ts';
 
 export const analyticsController = {
   getOverview(req: Request, res: Response) {
-    const users = userRepository.findAllSanitized();
+    const users = userRepository.findAllForOverview();
     const rules = policyRepository.getRules();
     const policy = policyRepository.getPolicy();
     const auditEvents = auditRepository.getEvents(200);

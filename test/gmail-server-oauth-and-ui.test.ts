@@ -407,6 +407,13 @@ async function runTests() {
 
     const parsedAuthUrl = new URL(connectJson.authorizationUrl);
     const firstState = parsedAuthUrl.searchParams.get('state')!;
+    const extractBindingCookie = (res: Response): string => {
+      const setCookie = res.headers.get('set-cookie') || '';
+      const m = setCookie.match(/gmail_oauth_binding=([^;]+)/);
+      assert.ok(m && m[1], 'Connect endpoint must set HttpOnly gmail_oauth_binding cookie');
+      return `gmail_oauth_binding=${m[1]}`;
+    };
+    const firstCookie = extractBindingCookie(connectRes);
     assert.ok(firstState && firstState.length >= 20);
 
     // A. Missing & Unknown state rejected
@@ -417,7 +424,8 @@ async function runTests() {
 
     // B. Access denied cancellation consumes state & stores no creds
     const cancelRes = await originalFetch(
-      `${baseUrl}/api/oauth/gmail/callback?error=access_denied&error_description=User+cancelled&state=${encodeURIComponent(firstState)}`
+      `${baseUrl}/api/oauth/gmail/callback?error=access_denied&error_description=User+cancelled&state=${encodeURIComponent(firstState)}`,
+      { headers: { Cookie: firstCookie } }
     );
     assert.strictEqual(cancelRes.status, 400);
     const cancelHtml = await cancelRes.text();
@@ -426,7 +434,8 @@ async function runTests() {
 
     // C. Replaying consumed state fails (409)
     const replayCancelRes = await originalFetch(
-      `${baseUrl}/api/oauth/gmail/callback?code=fake&state=${encodeURIComponent(firstState)}`
+      `${baseUrl}/api/oauth/gmail/callback?code=fake&state=${encodeURIComponent(firstState)}`,
+      { headers: { Cookie: firstCookie } }
     );
     assert.strictEqual(replayCancelRes.status, 409);
 
@@ -436,11 +445,14 @@ async function runTests() {
       headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({})
     });
+    const expCookie = extractBindingCookie(expConnectRes);
     const expState = new URL((await expConnectRes.json() as any).authorizationUrl).searchParams.get('state')!;
     db.prepare('UPDATE gmail_oauth_states SET expires_at = ? WHERE state = ?')
       .bind(new Date(Date.now() - 60_000).toISOString(), expState)
       .run();
-    const expCbRes = await originalFetch(`${baseUrl}/api/oauth/gmail/callback?code=ok&state=${encodeURIComponent(expState)}`);
+    const expCbRes = await originalFetch(`${baseUrl}/api/oauth/gmail/callback?code=ok&state=${encodeURIComponent(expState)}`, {
+      headers: { Cookie: expCookie }
+    });
     assert.strictEqual(expCbRes.status, 410);
 
     // E. Wrong Google account rejected (403) + revoked + zero DB storage
@@ -450,8 +462,11 @@ async function runTests() {
       headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({})
     });
+    const mismatchCookie = extractBindingCookie(mismatchConnect);
     const mismatchState = new URL((await mismatchConnect.json() as any).authorizationUrl).searchParams.get('state')!;
-    const mismatchCb = await originalFetch(`${baseUrl}/api/oauth/gmail/callback?code=auth_code_wrong&state=${encodeURIComponent(mismatchState)}`);
+    const mismatchCb = await originalFetch(`${baseUrl}/api/oauth/gmail/callback?code=auth_code_wrong&state=${encodeURIComponent(mismatchState)}`, {
+      headers: { Cookie: mismatchCookie }
+    });
     assert.strictEqual(mismatchCb.status, 403);
     assert.strictEqual(revokedTokens.length, 1, 'Mismatch grant must trigger Google token revoke');
     assert.strictEqual(db.prepare('SELECT * FROM gmail_sender_credentials').all().results.length, 0);
@@ -463,8 +478,11 @@ async function runTests() {
       headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({})
     });
+    const validCookie = extractBindingCookie(validConnect);
     const validState = new URL((await validConnect.json() as any).authorizationUrl).searchParams.get('state')!;
-    const validCb = await originalFetch(`${baseUrl}/api/oauth/gmail/callback?code=auth_code_valid&state=${encodeURIComponent(validState)}`);
+    const validCb = await originalFetch(`${baseUrl}/api/oauth/gmail/callback?code=auth_code_valid&state=${encodeURIComponent(validState)}`, {
+      headers: { Cookie: validCookie }
+    });
     assert.strictEqual(validCb.status, 200);
     const validHtml = await validCb.text();
     assert.ok(validHtml.includes('GMAIL_OAUTH_RESULT'));
@@ -486,8 +504,11 @@ async function runTests() {
       headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({})
     });
+    const noScopeCookie = extractBindingCookie(noScopeConn);
     const noScopeState = new URL(((await noScopeConn.json()) as any).authorizationUrl).searchParams.get('state')!;
-    const noScopeCb = await originalFetch(`${baseUrl}/api/oauth/gmail/callback?code=auth_code_noscope&state=${encodeURIComponent(noScopeState)}`);
+    const noScopeCb = await originalFetch(`${baseUrl}/api/oauth/gmail/callback?code=auth_code_noscope&state=${encodeURIComponent(noScopeState)}`, {
+      headers: { Cookie: noScopeCookie }
+    });
     assert.strictEqual(noScopeCb.status, 403);
     assert.ok((await noScopeCb.text()).includes('GMAIL_SCOPE_NOT_GRANTED'));
 
@@ -498,8 +519,11 @@ async function runTests() {
       headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({})
     });
+    const subCookie = extractBindingCookie(subConn);
     const subState = new URL(((await subConn.json()) as any).authorizationUrl).searchParams.get('state')!;
-    const subCb = await originalFetch(`${baseUrl}/api/oauth/gmail/callback?code=auth_code_sub&state=${encodeURIComponent(subState)}`);
+    const subCb = await originalFetch(`${baseUrl}/api/oauth/gmail/callback?code=auth_code_sub&state=${encodeURIComponent(subState)}`, {
+      headers: { Cookie: subCookie }
+    });
     assert.strictEqual(subCb.status, 403);
     assert.ok((await subCb.text()).includes('GMAIL_SUB_MISMATCH'));
     mockOAuthMode = 'valid_admin';
@@ -790,10 +814,16 @@ async function runTests() {
       .bind('w_sess_1', wAdminJwt, wAdminUser.username, wAdminUser.role)
       .run();
 
-    // Worker /api/* unknown route returns JSON (401 unauthenticated zero-trust, 404 authenticated)
+    // Worker /api/* unknown route returns JSON 404 API_ROUTE_NOT_FOUND (matching Express parity), while operational routes require auth (401)
     const w404Unauth = await worker.fetch(new Request('https://worker-test.example/api/does/not/exist'), workerEnv, {} as any);
-    assert.strictEqual(w404Unauth.status, 401);
+    assert.strictEqual(w404Unauth.status, 404);
     assert.ok((w404Unauth.headers.get('content-type') || '').includes('application/json'));
+    const w404UnauthJson: any = await w404Unauth.json();
+    assert.strictEqual(w404UnauthJson.errorCode, 'API_ROUTE_NOT_FOUND');
+
+    const wOpUnauth = await worker.fetch(new Request('https://worker-test.example/api/getDashboardMetrics', { method: 'POST', body: '{}' }), workerEnv, {} as any);
+    assert.strictEqual(wOpUnauth.status, 401);
+    assert.ok((wOpUnauth.headers.get('content-type') || '').includes('application/json'));
 
     const w404Sys = await worker.fetch(
       new Request('https://worker-test.example/api/system/does/not/exist', {
@@ -859,9 +889,13 @@ async function runTests() {
     assert.strictEqual(wConn.status, 200);
     const wConnJson: any = await wConn.json();
     const wState = new URL(wConnJson.authorizationUrl).searchParams.get('state')!;
+    const wCookieMatch = (wConn.headers.get('set-cookie') || '').match(/gmail_oauth_binding=([^;]+)/);
+    assert.ok(wCookieMatch && wCookieMatch[1], 'Worker /connect must issue HttpOnly gmail_oauth_binding cookie');
 
     const wCb = await worker.fetch(
-      new Request(`https://worker-test.example/api/oauth/gmail/callback?code=w_code&state=${encodeURIComponent(wState)}`),
+      new Request(`https://worker-test.example/api/oauth/gmail/callback?code=w_code&state=${encodeURIComponent(wState)}`, {
+        headers: { Cookie: `gmail_oauth_binding=${wCookieMatch[1]}` }
+      }),
       workerEnv,
       {} as any
     );

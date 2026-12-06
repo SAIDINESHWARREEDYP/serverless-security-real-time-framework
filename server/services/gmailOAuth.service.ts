@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { db } from '../db.ts';
 import { auditRepository } from '../repositories/audit.repository.ts';
 import type { UserRecord } from '../types/index.ts';
@@ -12,15 +13,22 @@ import {
   GmailDeliveryLifecycleState,
   GmailEncryptionKeyRing,
   buildGmailCallbackUrl,
+  constantTimeEqualWeb,
   decryptGmailSecret,
   encryptGmailSecret,
   formatConnectionStateLabel,
   generateCryptoUrlToken,
   getConfiguredGmailRedirectUri,
   isValidGoogleOAuthClientId,
+  parseNormalizedEmailFromConfig,
+  redactSensitiveAuthText,
   resolveGmailEncryptionKeyRing,
   rotateEncryptedGmailSecret,
-  sanitizeTrustedAppOrigin
+  sanitizeEnvSecretValue,
+  sanitizeOAuthAuthorizationCode,
+  sanitizeTrustedAppOrigin,
+  validateConfiguredGmailRedirectUri,
+  validateFinalGmailCallbackUrl
 } from '../../src/utils/gmailOAuthCrypto.ts';
 
 export interface GmailSenderStatusSummary {
@@ -57,8 +65,8 @@ export interface GmailSenderStatusSummary {
 }
 
 function getGmailOAuthClientCredentials() {
-  const clientId = process.env.GMAIL_CLIENT_ID?.trim() || '';
-  const clientSecret = process.env.GMAIL_CLIENT_SECRET?.trim() || '';
+  const clientId = sanitizeEnvSecretValue(process.env.GMAIL_CLIENT_ID);
+  const clientSecret = sanitizeEnvSecretValue(process.env.GMAIL_CLIENT_SECRET);
   const clientIdValidFormat = isValidGoogleOAuthClientId(clientId);
   return {
     clientId,
@@ -137,24 +145,25 @@ function formatDeliveryLifecycleLabel(state: GmailDeliveryLifecycleState): strin
 export function getGmailSenderStatus(appOrigin?: string): GmailSenderStatusSummary {
   const clientCreds = getGmailOAuthClientCredentials();
   const keyCheck = tryGetKeyRing();
-  const configuredRedirect = getConfiguredGmailRedirectUri(process.env);
+  const redirectCheck = validateConfiguredGmailRedirectUri(process.env);
+  const configuredRedirect = redirectCheck.valid ? redirectCheck.uri : '';
   const safeOrigin = sanitizeTrustedAppOrigin(appOrigin, [process.env.APP_URL, process.env.ZERO_TRUST_ORIGIN]) || 'http://localhost:3000';
   const callbackUrl = buildGmailCallbackUrl(safeOrigin, configuredRedirect);
 
-  const rawEmailFrom = process.env.EMAIL_FROM?.trim() || '';
-  const angleMatch = rawEmailFrom.match(/<([^<>]+)>/);
-  const normalizedEmailFrom = (angleMatch ? angleMatch[1] : rawEmailFrom).trim().toLowerCase();
-  const emailFromConfigured = Boolean(normalizedEmailFrom);
-  const emailFromMatchesDesignatedSender = normalizedEmailFrom === ADMIN_DESIGNATED_GMAIL_SENDER;
+  const emailFromCheck = parseNormalizedEmailFromConfig(process.env.EMAIL_FROM);
+  const emailFromConfigured = emailFromCheck.valid;
+  const emailFromMatchesDesignatedSender = emailFromCheck.valid && emailFromCheck.address === ADMIN_DESIGNATED_GMAIL_SENDER;
 
   const missingOrInvalidConfig: string[] = [];
   if (!clientCreds.clientIdConfigured) missingOrInvalidConfig.push('GMAIL_CLIENT_ID (missing)');
   else if (!clientCreds.clientIdValidFormat) missingOrInvalidConfig.push('GMAIL_CLIENT_ID (must end with .apps.googleusercontent.com)');
   if (!clientCreds.clientSecretConfigured) missingOrInvalidConfig.push('GMAIL_CLIENT_SECRET (missing)');
   if (!keyCheck.ok) missingOrInvalidConfig.push(`GMAIL_TOKEN_ENCRYPTION_KEY (${keyCheck.code === 'GMAIL_ENCRYPTION_KEY_INVALID_LENGTH' ? 'must decode to exact 32 bytes' : 'missing'})`);
-  if (!emailFromConfigured) missingOrInvalidConfig.push(`EMAIL_FROM (missing; set to ${ADMIN_DESIGNATED_GMAIL_SENDER})`);
+  if (!emailFromCheck.configured) missingOrInvalidConfig.push(`EMAIL_FROM (missing; set to ${ADMIN_DESIGNATED_GMAIL_SENDER})`);
+  else if (!emailFromCheck.valid) missingOrInvalidConfig.push(`EMAIL_FROM (${emailFromCheck.error || 'invalid RFC-compliant email address'})`);
   else if (!emailFromMatchesDesignatedSender) missingOrInvalidConfig.push(`EMAIL_FROM (does not match ${ADMIN_DESIGNATED_GMAIL_SENDER})`);
-  if (!configuredRedirect) missingOrInvalidConfig.push('GOOGLE_OAUTH_REDIRECT_URI (missing or invalid HTTP/HTTPS callback URL)');
+  if (!redirectCheck.provided) missingOrInvalidConfig.push(`GOOGLE_OAUTH_REDIRECT_URI (missing; expected ...${GMAIL_CALLBACK_PATH})`);
+  else if (!redirectCheck.valid) missingOrInvalidConfig.push(`${redirectCheck.envVarName || 'GOOGLE_OAUTH_REDIRECT_URI'} (invalid: ${redirectCheck.reason || `must end with ${GMAIL_CALLBACK_PATH}`})`);
 
   let credRow: any = null;
   let hasPendingState = false;
@@ -190,11 +199,20 @@ export function getGmailSenderStatus(appOrigin?: string): GmailSenderStatusSumma
   else if (rawLastSend === 'FAILED') lastDeliveryState = 'FAILED';
   else lastDeliveryState = connectionState;
 
+  const grantedScopes = credRow?.scope ? String(credRow.scope).split(/\s+/).filter(Boolean) : [];
+  const hasRequiredSendScope = grantedScopes.includes(GMAIL_SEND_SCOPE);
+  const matchesDesignatedSender =
+    typeof credRow?.sender_email === 'string' &&
+    credRow.sender_email.trim().toLowerCase() === ADMIN_DESIGNATED_GMAIL_SENDER;
+
   const connected =
     Boolean(credRow) &&
     connectionState === 'CONNECTED' &&
     clientCreds.configured &&
-    keyCheck.ok;
+    keyCheck.ok &&
+    Boolean(credRow?.encrypted_refresh_token) &&
+    matchesDesignatedSender &&
+    hasRequiredSendScope;
 
   return {
     designatedSender: ADMIN_DESIGNATED_GMAIL_SENDER,
@@ -203,7 +221,7 @@ export function getGmailSenderStatus(appOrigin?: string): GmailSenderStatusSumma
     connectionLabel: formatConnectionStateLabel(connectionState),
     lastDeliveryState,
     lastDeliveryLabel: formatDeliveryLifecycleLabel(lastDeliveryState),
-    scopes: credRow?.scope ? String(credRow.scope).split(/\s+/).filter(Boolean) : [...GMAIL_OAUTH_SCOPES],
+    scopes: grantedScopes.length > 0 ? grantedScopes : [...GMAIL_OAUTH_SCOPES],
     clientConfigured: clientCreds.configured,
     clientIdConfigured: clientCreds.clientIdConfigured,
     clientIdValidFormat: clientCreds.clientIdValidFormat,
@@ -225,7 +243,7 @@ export function getGmailSenderStatus(appOrigin?: string): GmailSenderStatusSumma
     lastSendAt: credRow?.last_send_at || null,
     lastMessageId: credRow?.last_message_id || null,
     lastErrorCode: credRow?.last_error_code || null,
-    lastError: credRow?.last_error || null,
+    lastError: credRow?.last_error ? redactSensitiveAuthText(credRow.last_error) : null,
     updatedAt: credRow?.updated_at || null
   };
 }
@@ -244,6 +262,7 @@ export function startGmailOAuthConnect(params: {
   authorizationUrl?: string;
   redirectUri?: string;
   stateExpiresInSeconds?: number;
+  browserBindingToken?: string;
   gmailSender?: GmailSenderStatusSummary;
 } {
   if (params.adminUser.username.toLowerCase() !== 'secops_admin') {
@@ -290,6 +309,18 @@ export function startGmailOAuthConnect(params: {
     };
   }
 
+  // Fail closed if an explicit GOOGLE_OAUTH_REDIRECT_URI / GMAIL_REDIRECT_URI env var is malformed
+  const redirectCheck = validateConfiguredGmailRedirectUri(process.env);
+  if (redirectCheck.provided && !redirectCheck.valid) {
+    return {
+      success: false,
+      status: 503,
+      errorCode: 'GMAIL_REDIRECT_URI_INVALID',
+      error: redirectCheck.reason || `GOOGLE_OAUTH_REDIRECT_URI must be an exact callback URL ending with ${GMAIL_CALLBACK_PATH}.`,
+      gmailSender: getGmailSenderStatus(params.appOrigin)
+    };
+  }
+
   const safeAppOrigin =
     sanitizeTrustedAppOrigin(params.appOrigin, [process.env.APP_URL, process.env.ZERO_TRUST_ORIGIN]) ||
     'http://localhost:3000';
@@ -300,10 +331,12 @@ export function startGmailOAuthConnect(params: {
   ]);
 
   const state = generateCryptoUrlToken(32);
+  const browserBindingToken = generateCryptoUrlToken(32);
+  const browserBindingHash = crypto.createHash('sha256').update(browserBindingToken).digest('hex');
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const expiresAtIso = new Date(nowMs + 10 * 60 * 1000).toISOString();
-  const redirectUri = buildGmailCallbackUrl(safeAppOrigin, getConfiguredGmailRedirectUri(process.env));
+  const redirectUri = buildGmailCallbackUrl(safeAppOrigin, redirectCheck.valid ? redirectCheck.uri : '');
 
   db.transaction(() => {
     db.prepare('UPDATE gmail_oauth_states SET consumed = 1, consumed_at = ? WHERE admin_user_id = ? AND consumed = 0')
@@ -313,8 +346,8 @@ export function startGmailOAuthConnect(params: {
     db.prepare(
       `INSERT INTO gmail_oauth_states (
         state, admin_user_id, admin_username, admin_session_id,
-        expected_sender_email, redirect_uri, opener_origin, expires_at, consumed, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+        expected_sender_email, redirect_uri, opener_origin, browser_binding_hash, expires_at, consumed, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
     )
       .bind(
         state,
@@ -324,6 +357,7 @@ export function startGmailOAuthConnect(params: {
         ADMIN_DESIGNATED_GMAIL_SENDER,
         redirectUri,
         safeOpenerOrigin,
+        browserBindingHash,
         expiresAtIso,
         nowIso
       )
@@ -365,6 +399,7 @@ export function startGmailOAuthConnect(params: {
     authorizationUrl,
     redirectUri,
     stateExpiresInSeconds: 600,
+    browserBindingToken,
     gmailSender: getGmailSenderStatus(safeAppOrigin)
   };
 }
@@ -374,6 +409,7 @@ export async function handleGmailOAuthCallback(params: {
   state?: string;
   error?: string;
   errorDescription?: string;
+  browserBindingCookie?: string | null;
   ipAddress?: string;
 }): Promise<{
   success: boolean;
@@ -436,6 +472,39 @@ export async function handleGmailOAuthCallback(params: {
     };
   }
 
+  // Verify HttpOnly browser session cookie digest BEFORE consuming state / exchanging authorization code
+  const expectedBindingHash = typeof stateRow.browser_binding_hash === 'string' ? stateRow.browser_binding_hash.trim() : '';
+  const presentedCookieToken = typeof params.browserBindingCookie === 'string' ? params.browserBindingCookie.trim() : '';
+  const presentedBindingHash = presentedCookieToken
+    ? crypto.createHash('sha256').update(presentedCookieToken).digest('hex')
+    : '';
+  const bindingValid = Boolean(expectedBindingHash && presentedBindingHash && constantTimeEqualWeb(presentedBindingHash, expectedBindingHash));
+
+  if (!bindingValid) {
+    db.prepare('UPDATE gmail_oauth_states SET consumed = 1, consumed_at = ? WHERE state = ? AND consumed = 0')
+      .bind(nowIso, cleanState)
+      .run();
+
+    auditRepository.record({
+      username: stateRow.admin_username || 'unknown',
+      requested_function: '/api/oauth/gmail/callback',
+      calculated_risk: 90,
+      status: 'BLOCKED',
+      reason: `[GMAIL OAUTH BINDING MISMATCH] Rejected OAuth callback for [${stateRow.admin_username}] due to missing or mismatched HttpOnly browser binding cookie.`,
+      verification_latency_ms: 1.0,
+      event_type: 'ADMIN_GMAIL_OAUTH_BINDING_MISMATCH'
+    });
+
+    return {
+      success: false,
+      status: 403,
+      connectionState: 'FAILED',
+      errorCode: 'OAUTH_SESSION_BINDING_MISMATCH',
+      message: 'OAuth callback browser session binding cookie is missing or invalid. Restart Connect Gmail Sender from your active Administrator browser session.',
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+
   const cas = db
     .prepare('UPDATE gmail_oauth_states SET consumed = 1, consumed_at = ? WHERE state = ? AND consumed = 0')
     .bind(nowIso, cleanState)
@@ -485,20 +554,43 @@ export async function handleGmailOAuthCallback(params: {
     };
   }
 
-  const code = typeof params.code === 'string' ? params.code.trim() : '';
-  if (!code) {
+  const codeCheck = sanitizeOAuthAuthorizationCode(params.code);
+  if (!codeCheck.valid) {
     return {
       success: false,
       status: 400,
       connectionState: 'FAILED',
-      errorCode: 'OAUTH_CODE_MISSING',
-      message: 'Missing Google authorization code in callback query.',
+      errorCode: params.code ? 'OAUTH_CODE_INVALID' : 'OAUTH_CODE_MISSING',
+      message: codeCheck.reason || 'Missing Google authorization code in callback query.',
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+  const code = codeCheck.code;
+
+  const stateUrlCheck = validateFinalGmailCallbackUrl(stateRow.redirect_uri);
+  if (!stateUrlCheck.valid) {
+    return {
+      success: false,
+      status: 400,
+      connectionState: 'FAILED',
+      errorCode: 'GMAIL_REDIRECT_URI_INVALID',
+      message: stateUrlCheck.reason || `OAuth state redirect URI must end with ${GMAIL_CALLBACK_PATH}.`,
       openerOrigin: stateRow.opener_origin || null
     };
   }
 
-  const configuredRedirect = getConfiguredGmailRedirectUri(process.env);
-  if (configuredRedirect && stateRow.redirect_uri !== configuredRedirect) {
+  const redirectCheck = validateConfiguredGmailRedirectUri(process.env);
+  if (redirectCheck.provided && !redirectCheck.valid) {
+    return {
+      success: false,
+      status: 400,
+      connectionState: 'FAILED',
+      errorCode: 'GMAIL_REDIRECT_URI_INVALID',
+      message: redirectCheck.reason || `Server GOOGLE_OAUTH_REDIRECT_URI must match exact callback path ${GMAIL_CALLBACK_PATH}.`,
+      openerOrigin: stateRow.opener_origin || null
+    };
+  }
+  if (redirectCheck.valid && stateRow.redirect_uri !== redirectCheck.uri) {
     return {
       success: false,
       status: 400,
@@ -1017,6 +1109,7 @@ export function markGmailConnectionError(params: {
   error: string;
 }) {
   const nowIso = new Date().toISOString();
+  const safeErr = redactSensitiveAuthText(params.error).slice(0, 240);
   try {
     db.prepare(
       `UPDATE gmail_sender_credentials
@@ -1025,7 +1118,7 @@ export function markGmailConnectionError(params: {
            access_token_expires_at = NULL, updated_at = ?
        WHERE id = 'primary'`
     )
-      .bind(params.connectionState, params.errorCode, params.error.slice(0, 240), nowIso)
+      .bind(params.connectionState, params.errorCode, safeErr, nowIso)
       .run();
 
     auditRepository.broadcast({
@@ -1045,6 +1138,7 @@ export function updateGmailSendLifecycle(params: {
   error?: string;
 }) {
   const nowIso = new Date().toISOString();
+  const safeErr = params.error ? redactSensitiveAuthText(params.error).slice(0, 240) : null;
   try {
     db.prepare(
       `UPDATE gmail_sender_credentials
@@ -1062,7 +1156,7 @@ export function updateGmailSendLifecycle(params: {
         nowIso,
         params.messageId || null,
         params.errorCode || null,
-        params.error ? params.error.slice(0, 240) : null,
+        safeErr,
         nowIso
       )
       .run();

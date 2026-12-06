@@ -722,59 +722,66 @@ export const AICloudThreatShield: React.FC<AICloudThreatShieldProps> = ({
                     </div>
 
                     {/* Radial Threat Gauge */}
-                    <div className={`flex items-center gap-2 self-end sm:self-center shrink-0 p-2 rounded-xl border ${
-                      isLight ? 'bg-white border-slate-200' : 'bg-slate-950/60 border-slate-800'
-                    }`}>
-                      <div className="relative w-12 h-12 flex items-center justify-center">
-                        <svg className="w-12 h-12 -rotate-90" viewBox="0 0 44 44">
-                          <circle
-                            cx="22"
-                            cy="22"
-                            r="18"
-                            fill="none"
-                            stroke={isLight ? '#e2e8f0' : '#1e293b'}
-                            strokeWidth="4"
-                          />
-                          <circle
-                            cx="22"
-                            cy="22"
-                            r="18"
-                            fill="none"
-                            stroke={
-                              scanResult.riskScore >= 75
-                                ? '#f43f5e'
-                                : scanResult.riskScore >= 35
-                                ? '#f59e0b'
-                                : '#10b981'
-                            }
-                            strokeWidth="4"
-                            strokeDasharray={113.1}
-                            strokeDashoffset={113.1 - (113.1 * Math.min(scanResult.riskScore, 100)) / 100}
-                            strokeLinecap="round"
-                            className="transition-all duration-700 ease-out"
-                          />
-                        </svg>
-                        <span className={`absolute font-mono font-bold text-[10px] tabular-nums ${isLight ? 'text-slate-900' : 'text-white'}`}>
-                          {scanResult.riskScore}%
-                        </span>
-                      </div>
-                      <div className="text-left text-[9px] font-mono">
-                        <div className="text-slate-500 uppercase">Threat Level</div>
-                        <div className={`font-bold ${
-                          scanResult.riskScore >= 75
-                            ? 'text-rose-500'
-                            : scanResult.riskScore >= 35
-                            ? 'text-amber-500'
-                            : 'text-emerald-500'
+                    {(() => {
+                      const numericRisk = Number(scanResult?.riskScore);
+                      const safeRisk = Number.isFinite(numericRisk) ? Math.min(Math.max(numericRisk, 0), 100) : 0;
+                      const ringDashOffset = 113.1 - (113.1 * safeRisk) / 100;
+                      return (
+                        <div className={`flex items-center gap-2 self-end sm:self-center shrink-0 p-2 rounded-xl border ${
+                          isLight ? 'bg-white border-slate-200' : 'bg-slate-950/60 border-slate-800'
                         }`}>
-                          {scanResult.riskScore >= 75
-                            ? 'CRITICAL'
-                            : scanResult.riskScore >= 35
-                            ? 'ELEVATED'
-                            : 'NOMINAL'}
+                          <div className="relative w-12 h-12 flex items-center justify-center">
+                            <svg className="w-12 h-12 -rotate-90" viewBox="0 0 44 44">
+                              <circle
+                                cx="22"
+                                cy="22"
+                                r="18"
+                                fill="none"
+                                stroke={isLight ? '#e2e8f0' : '#1e293b'}
+                                strokeWidth="4"
+                              />
+                              <circle
+                                cx="22"
+                                cy="22"
+                                r="18"
+                                fill="none"
+                                stroke={
+                                  safeRisk >= 75
+                                    ? '#f43f5e'
+                                    : safeRisk >= 35
+                                    ? '#f59e0b'
+                                    : '#10b981'
+                                }
+                                strokeWidth="4"
+                                strokeDasharray={113.1}
+                                strokeDashoffset={Number.isFinite(ringDashOffset) ? ringDashOffset : 113.1}
+                                strokeLinecap="round"
+                                className="transition-all duration-700 ease-out"
+                              />
+                            </svg>
+                            <span className={`absolute font-mono font-bold text-[10px] tabular-nums ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                              {safeRisk}%
+                            </span>
+                          </div>
+                          <div className="text-left text-[9px] font-mono">
+                            <div className="text-slate-500 uppercase">Threat Level</div>
+                            <div className={`font-bold ${
+                              safeRisk >= 75
+                                ? 'text-rose-500'
+                                : safeRisk >= 35
+                                ? 'text-amber-500'
+                                : 'text-emerald-500'
+                            }`}>
+                              {safeRisk >= 75
+                                ? 'CRITICAL'
+                                : safeRisk >= 35
+                                ? 'ELEVATED'
+                                : 'NOMINAL'}
+                            </div>
+                          </div>
                         </div>
-                      </div>
-                    </div>
+                      );
+                    })()}
                   </div>
 
                   {/* Metrics Grid */}

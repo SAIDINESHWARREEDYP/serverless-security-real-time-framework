@@ -467,6 +467,8 @@ export class EmailAuthService {
     provider?: string;
     providerMessageId?: string;
     deliveryError?: string;
+    errorCode?: string;
+    retryAfterSeconds?: number;
   }> {
     if (!isAdminRole(params.adminUser.role)) {
       return { success: false, status: 403, error: 'Forbidden: Only Administrators may manage administrator email configuration.' };
@@ -502,6 +504,22 @@ export class EmailAuthService {
         targetEmail = check.normalized;
         emailChanged = true;
       }
+    }
+
+    const rateCheck = this.checkAdminEmailRateLimit(
+      cfg.admin_user_id,
+      params.adminUser.username,
+      '/api/system/email-config/admin'
+    );
+    if (!rateCheck.allowed) {
+      return {
+        success: false,
+        status: 429,
+        errorCode: 'ADMIN_VERIFICATION_RATE_LIMITED',
+        retryAfterSeconds: rateCheck.retryAfterSeconds,
+        error: rateCheck.error,
+        config: this.getAdminEmailConfig().config
+      };
     }
 
     const reqExpiresAt = new Date(nowMs + EMAIL_REQUEST_TTL_MS).toISOString();
@@ -610,29 +628,70 @@ export class EmailAuthService {
       event_type: emailRes.success ? 'ADMIN_EMAIL_VERIFICATION_SENT' : 'ADMIN_EMAIL_VERIFICATION_FAILED'
     });
 
-    const latest = this.getAdminEmailConfig();
     if (!emailRes.success) {
+      db.prepare("UPDATE email_association_requests SET approval_status = 'CANCELLED' WHERE id = ?").bind(requestId).run();
+      db.prepare('UPDATE email_ownership_challenges SET consumed = 1, consumed_at = ? WHERE id = ?')
+        .bind(new Date().toISOString(), challengeId)
+        .run();
+      const refreshedAfterCancel = this.getAdminEmailConfig();
       return {
         success: false,
         status: emailRes.status,
+        errorCode: emailRes.providerErrorCode || 'EMAIL_PROVIDER_UNCONFIGURED',
         error: emailRes.error,
-        config: latest.config,
-        providerStatus: latest.providerStatus,
+        config: refreshedAfterCancel.config,
+        providerStatus: await getLiveEmailProviderStatus(baseOrigin),
         verificationEmailSent: false,
         provider: emailRes.provider,
         deliveryError: emailRes.error
       };
     }
 
+    const latest = this.getAdminEmailConfig();
     return {
       success: true,
       status: 200,
       config: latest.config,
-      providerStatus: latest.providerStatus,
+      providerStatus: await getLiveEmailProviderStatus(baseOrigin),
       verificationEmailSent: true,
       provider: emailRes.provider,
       providerMessageId: emailRes.providerMessageId
     };
+  }
+
+  private checkAdminEmailRateLimit(
+    adminUserId: string,
+    actorUsername: string,
+    routePath: string
+  ): { allowed: boolean; retryAfterSeconds?: number; error?: string } {
+    const windowMs = 60_000;
+    const cutoffIso = new Date(Date.now() - windowMs).toISOString();
+    const row = db
+      .prepare(
+        "SELECT COUNT(*) as cnt, MIN(requested_at) as oldest FROM email_association_requests WHERE user_id = ? AND request_type = 'ADMIN_CONFIG' AND requested_at >= ?"
+      )
+      .bind(adminUserId, cutoffIso)
+      .first<{ cnt: number; oldest: string | null }>();
+    const count = Number(row?.cnt || 0);
+    if (count >= 3) {
+      const oldestMs = row?.oldest ? new Date(row.oldest).getTime() : Date.now();
+      const retryAfterSeconds = Math.max(1, Math.min(60, Math.ceil((oldestMs + windowMs - Date.now()) / 1000)));
+      auditRepository.record({
+        username: actorUsername,
+        requested_function: routePath,
+        calculated_risk: 50,
+        status: 'BLOCKED',
+        reason: `[ADMIN EMAIL RATE LIMITED] Blocked repeated administrator verification email request (${count} requests within 60s window). Retry after ${retryAfterSeconds}s.`,
+        verification_latency_ms: 0.7,
+        event_type: 'ADMIN_EMAIL_RATE_LIMITED'
+      });
+      return {
+        allowed: false,
+        retryAfterSeconds,
+        error: `Rate limit exceeded: too many administrator verification email requests. Try again in ${retryAfterSeconds}s.`
+      };
+    }
+    return { allowed: true };
   }
 
   public async directActivateAdminEmail(params: {
@@ -654,6 +713,7 @@ export class EmailAuthService {
     provider?: string;
     providerMessageId?: string;
     expiresInSeconds?: number;
+    retryAfterSeconds?: number;
   }> {
     if (!isAdminRole(params.adminUser.role)) {
       return {
@@ -737,7 +797,23 @@ export class EmailAuthService {
       }
     }
 
-    const liveStatus = await getLiveEmailProviderStatus();
+    const rateCheck = this.checkAdminEmailRateLimit(
+      cfg.admin_user_id,
+      params.adminUser.username,
+      '/api/system/email-config/admin/direct-activate'
+    );
+    if (!rateCheck.allowed) {
+      return {
+        success: false,
+        status: 429,
+        errorCode: 'ADMIN_VERIFICATION_RATE_LIMITED',
+        retryAfterSeconds: rateCheck.retryAfterSeconds,
+        error: rateCheck.error,
+        config: this.getAdminEmailConfig().config
+      };
+    }
+
+    const liveStatus = await getLiveEmailProviderStatus(params.appOrigin);
     if (!liveStatus.configured && !params.transientGmailAccessToken) {
       const latest = this.getAdminEmailConfig();
       auditRepository.record({
@@ -2391,7 +2467,7 @@ export class EmailAuthService {
     try {
       const recentAlert = db
         .prepare(
-          "SELECT created_at FROM email_delivery_records WHERE user_id = ? AND purpose = 'ADMIN_RECOVERY_ALERT' AND delivery_status = 'SENT' ORDER BY created_at DESC LIMIT 1"
+          "SELECT created_at FROM email_delivery_records WHERE user_id = ? AND purpose = 'ADMIN_RECOVERY_ALERT' AND delivery_status = 'SENT' AND (idempotency_key IS NULL OR idempotency_key NOT LIKE 'smtp_connectivity_test_%') ORDER BY created_at DESC LIMIT 1"
         )
         .bind(user.id)
         .first<{ created_at: string }>();

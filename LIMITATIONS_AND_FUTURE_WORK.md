@@ -6,8 +6,10 @@
    - In horizontally autoscaled serverless container environments (e.g. 100+ concurrent worker instances), rate-limiting and temporary MFA challenge maps benefit from distributed Redis/KV caches to prevent cache divergence across distinct nodes.
 2. **Regex-Based Payload Inspection Complexity**:
    - While regular expressions execute in $< 0.25\text{ ms}$, highly polymorphic adversarial payloads with nested multi-layer base64/hex encoding require recursive decoding pipelines to detect obfuscated payloads.
-3. **Hardware Token (FIDO2 / WebAuthn) Integration**:
-   - Currently, factor 2 authentication implements RFC 6238 TOTP (Google Authenticator, Microsoft Authenticator) and SMS OTP. Integrating hardware security keys (YubiKey / WebAuthn) would achieve FIPS 140-3 Level 4 assurance.
+3. **Hardware Token (FIDO2 / WebAuthn) & External Provider Scope**:
+   - Currently, factor 2 authentication implements laptop-accessible single-use SHA-256 recovery codes, optional RFC 6238 TOTP (Google/Microsoft Authenticator), and server-side Email OTP; direct SMS carrier dispatch is intentionally disabled (`501 Not Implemented`). Integrating hardware security keys (FIDO2 / WebAuthn) would raise hardware assurance.
+4. **Remote Edge Deployment, Live OAuth Consent & Dependency Upgrades**:
+   - Remote Cloudflare Workers/D1 execution, live Google OAuth 2.0 interactive consent (`0` credentials in sandbox D1), and major/minor upgrades for the 17 transitive/dev advisories flagged by `bun audit` remain operational deployment tasks outside the local sandbox.
 
 ---
 

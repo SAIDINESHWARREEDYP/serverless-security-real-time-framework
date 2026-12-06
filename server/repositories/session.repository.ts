@@ -164,6 +164,7 @@ class SessionRepository {
   public revoke(target: {
     token?: string;
     username?: string;
+    userId?: string;
     revokedBy: string;
     reason?: string;
   }): { revokedCount: number; affectedUsers: string[] } {
@@ -200,9 +201,13 @@ class SessionRepository {
         'UPDATE active_sessions SET revoked = 1, revoked_at = ?, revoked_by = ?, revocation_reason = ? WHERE LOWER(username) = LOWER(?) AND revoked = 0'
       ).bind(nowIso, revokedBy, reason, target.username).run();
 
-      const res2 = db.prepare(
-        "UPDATE sessions SET status = 'revoked', revoked_at = ?, revoked_by = ?, revocation_reason = ? WHERE LOWER(user_id) = LOWER(?) AND status = 'active'"
-      ).bind(nowIso, revokedBy, reason, target.username).run();
+      const res2 = target.userId
+        ? db.prepare(
+            "UPDATE sessions SET status = 'revoked', revoked_at = ?, revoked_by = ?, revocation_reason = ? WHERE (user_id = ? OR LOWER(user_id) = LOWER(?)) AND status = 'active'"
+          ).bind(nowIso, revokedBy, reason, target.userId, target.username).run()
+        : db.prepare(
+            "UPDATE sessions SET status = 'revoked', revoked_at = ?, revoked_by = ?, revocation_reason = ? WHERE LOWER(user_id) = LOWER(?) AND status = 'active'"
+          ).bind(nowIso, revokedBy, reason, target.username).run();
 
       count += Math.max(res1.changes || 0, res2.changes || 0, 1);
     }

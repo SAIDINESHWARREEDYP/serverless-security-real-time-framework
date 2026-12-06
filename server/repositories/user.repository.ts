@@ -32,6 +32,11 @@ class UserRepository {
     return all.map((u) => this.sanitize(u));
   }
 
+  public findAllForOverview(): Partial<SanitizedUser>[] {
+    const all = this.findAll();
+    return all.map((u) => this.sanitizeForOverview(u));
+  }
+
   public sanitize(u: UserRecord | any): SanitizedUser {
     let backupCodesCount = 0;
     if (Array.isArray(u.mfa_backup_codes)) {
@@ -102,6 +107,28 @@ class UserRepository {
       approved_by: u.approved_by || u.approvedBy,
       last_login_at: u.last_login_at || u.lastLoginAt,
       request_justification: u.request_justification || u.requestJustification
+    };
+  }
+
+  public sanitizeForOverview(u: UserRecord | any): Partial<SanitizedUser> {
+    const full = this.sanitize(u);
+    const {
+      phone: _phone,
+      email: _email,
+      request_justification: _justification,
+      ...overviewSafe
+    } = full;
+    return overviewSafe;
+  }
+
+  public sanitizePublicStatus(u: UserRecord | any) {
+    return {
+      id: u.id,
+      username: u.username,
+      role: u.role,
+      base_risk_score: u.base_risk_score,
+      status: u.status,
+      department: u.department
     };
   }
 

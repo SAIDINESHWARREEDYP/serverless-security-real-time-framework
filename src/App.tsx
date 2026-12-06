@@ -17,6 +17,7 @@ import { UserDatabaseModal } from './components/UserDatabaseModal.tsx';
 import { DeveloperWorkbench } from './components/DeveloperWorkbench.tsx';
 import { AICloudThreatShield } from './components/AICloudThreatShield.tsx';
 import { EdgeTopologyGraphic } from './components/EdgeTopologyGraphic.tsx';
+import { D1ArchitectureStatusWidget, D1SchemaDiagramD3 } from './components/D1SchemaDiagramD3.tsx';
 import { SidebarNavigation } from './components/SidebarNavigation.tsx';
 import { RbacManagementModal } from './components/RbacManagementModal.tsx';
 import { FunctionInventoryExplorer } from './components/FunctionInventoryExplorer.tsx';
@@ -60,7 +61,9 @@ import {
   ShieldAlert,
   X
 } from 'lucide-react';
-import { setActiveAuthToken, setActiveAdminSessionId, getAuthRequestHeaders } from './utils/authTokenStore.ts';
+import { setActiveAuthToken, setActiveAdminSessionId, getActiveAuthToken, getAuthRequestHeaders } from './utils/authTokenStore.ts';
+import { parseApiJsonSafe } from './utils/safeApiJson.ts';
+import { KNOWN_SERVERLESS_FUNCTIONS, validateMarkovRuleInput } from './utils/markovRuleValidation.ts';
 
 export default function App() {
   const { theme } = useTheme();
@@ -72,12 +75,12 @@ export default function App() {
   ]);
 
   const [rules, setRules] = useState<FunctionRule[]>([
-    { id: 1, current_function: 'login', allowed_next_function: 'getDashboardMetrics' },
-    { id: 2, current_function: 'getDashboardMetrics', allowed_next_function: 'viewSecurityLogs' },
-    { id: 3, current_function: 'viewSecurityLogs', allowed_next_function: 'deployWorkerCode' },
-    { id: 4, current_function: 'deployWorkerCode', allowed_next_function: 'updateSystemPolicy' },
-    { id: 5, current_function: 'viewSecurityLogs', allowed_next_function: 'rotateEncryptionKeys' },
-    { id: 6, current_function: 'rotateEncryptionKeys', allowed_next_function: 'purgeColdStorageBackups' }
+    { id: 1, current_function: 'login', allowed_next_function: 'getDashboardMetrics', active: true },
+    { id: 2, current_function: 'getDashboardMetrics', allowed_next_function: 'viewSecurityLogs', active: true },
+    { id: 3, current_function: 'viewSecurityLogs', allowed_next_function: 'deployWorkerCode', active: true },
+    { id: 4, current_function: 'deployWorkerCode', allowed_next_function: 'updateSystemPolicy', active: true },
+    { id: 5, current_function: 'viewSecurityLogs', allowed_next_function: 'rotateEncryptionKeys', active: true },
+    { id: 6, current_function: 'rotateEncryptionKeys', allowed_next_function: 'purgeColdStorageBackups', active: true }
   ]);
 
   const [logs, setLogs] = useState<SecurityAuditLog[]>([]);
@@ -209,8 +212,28 @@ export default function App() {
   const [inlineMsg, setInlineMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Architecture inline new rule state
-  const [newRuleCurrent, setNewRuleCurrent] = useState('login');
-  const [newRuleNext, setNewRuleNext] = useState('getDashboardMetrics');
+  const [newRuleCurrent, setNewRuleCurrent] = useState('');
+  const [newRuleNext, setNewRuleNext] = useState('');
+  const [togglingRuleId, setTogglingRuleId] = useState<number | null>(null);
+  const [ruleActionError, setRuleActionError] = useState<string | null>(null);
+  const isAdminSession =
+    currentSession?.user?.role === 'Admin' ||
+    currentSession?.user?.role === 'Super Administrator' ||
+    currentSession?.user?.role === 'Security Administrator';
+
+  const archRuleValidation = useMemo(
+    () => validateMarkovRuleInput(newRuleCurrent, newRuleNext, rules),
+    [newRuleCurrent, newRuleNext, rules]
+  );
+
+  const archFunctionSuggestions = useMemo(() => {
+    const names = new Set<string>(KNOWN_SERVERLESS_FUNCTIONS);
+    for (const r of rules) {
+      if (r.current_function) names.add(r.current_function);
+      if (r.allowed_next_function) names.add(r.allowed_next_function);
+    }
+    return Array.from(names);
+  }, [rules]);
 
   // Network connectivity status derived from SSE monitor
   const connectionStatus = useMemo<'connected' | 'syncing' | 'reconnecting'>(() => {
@@ -401,25 +424,63 @@ export default function App() {
     ]);
   }, []);
 
-  // Fetch system overview safely with graceful retry handling
+  // Fetch system overview safely according to authenticated role (never hit protected overview anonymously)
   const fetchOverview = useCallback(async () => {
+    const token = currentSession?.token || getActiveAuthToken();
+    if (!token) {
+      setIsRefreshing(false);
+      return;
+    }
+
     setIsRefreshing(true);
     try {
-      const res = await fetch('/api/system/overview', {
-        headers: { Accept: 'application/json' }
+      const headers = getAuthRequestHeaders({
+        Accept: 'application/json',
+        Authorization: `Bearer ${token}`
       });
-      if (res.ok) {
-        const data: SystemOverview = await res.json();
-        if (data && Array.isArray(data.users)) setUsers(data.users);
-        if (data && Array.isArray(data.rules)) setRules(data.rules);
-        if (data && Array.isArray(data.auditEvents) && data.auditEvents.length > 0) {
-          setLogs(data.auditEvents);
-        } else if (data && Array.isArray(data.logs)) {
-          setLogs(data.logs);
+      const role = currentSession?.user?.role || '';
+      const isOpsRole = ['Admin', 'Super Administrator', 'Security Administrator', 'Security Analyst', 'Auditor'].includes(role);
+
+      if (isOpsRole) {
+        const res = await fetch('/api/system/overview', { headers });
+        if (res.ok) {
+          const data: SystemOverview = await res.json();
+          if (data && Array.isArray(data.users)) setUsers(data.users);
+          if (data && Array.isArray(data.rules)) setRules(data.rules);
+          if (data && Array.isArray(data.auditEvents) && data.auditEvents.length > 0) {
+            setLogs(data.auditEvents);
+          } else if (data && Array.isArray(data.logs)) {
+            setLogs(data.logs);
+          }
+          if (data && data.policyConfig) setPolicyConfig(data.policyConfig);
+          if (data && Array.isArray(data.dailyActivitySeries)) {
+            setDailyActivitySeries(data.dailyActivitySeries);
+          }
         }
-        if (data && data.policyConfig) setPolicyConfig(data.policyConfig);
-        if (data && Array.isArray(data.dailyActivitySeries)) {
-          setDailyActivitySeries(data.dailyActivitySeries);
+      } else {
+        const [policyRes, rulesRes, logsRes] = await Promise.all([
+          fetch('/api/system/policy-config', { headers }).catch(() => null),
+          fetch('/api/system/rules', { headers }).catch(() => null),
+          fetch('/api/v1/audit/logs?limit=100', { headers }).catch(() => null)
+        ]);
+        if (policyRes && policyRes.ok) {
+          const pol = await policyRes.json().catch(() => null);
+          if (pol && typeof pol.maxRiskThreshold === 'number') setPolicyConfig(pol);
+        }
+        if (rulesRes && rulesRes.ok) {
+          const rData = await rulesRes.json().catch(() => null);
+          if (rData && Array.isArray(rData.rules)) setRules(rData.rules);
+        }
+        if (logsRes && logsRes.ok) {
+          const lData = await logsRes.json().catch(() => null);
+          const scopedLogs = Array.isArray(lData?.events) ? lData.events : Array.isArray(lData?.logs) ? lData.logs : null;
+          if (scopedLogs) setLogs(scopedLogs);
+        }
+        if (currentSession?.user) {
+          setUsers((prev) => {
+            const exists = prev.some((u) => u.username === currentSession.user.username);
+            return exists ? prev : [currentSession.user];
+          });
         }
       }
     } catch {
@@ -427,7 +488,7 @@ export default function App() {
     } finally {
       setIsRefreshing(false);
     }
-  }, []);
+  }, [currentSession?.token, currentSession?.user]);
 
   useEffect(() => {
     fetchOverviewRef.current = fetchOverview;
@@ -479,9 +540,10 @@ export default function App() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token })
     })
-      .then((res) => res.json().then((data) => ({ ok: res.ok, data })))
-      .then(({ ok, data }) => {
-        if (ok && data.success) {
+      .then((res) => parseApiJsonSafe(res))
+      .then((parsed) => {
+        const data = parsed.data || {};
+        if (parsed.ok && data.success) {
           setEmailVerifyBanner({
             type: 'success',
             text:
@@ -494,7 +556,7 @@ export default function App() {
         } else {
           setEmailVerifyBanner({
             type: 'error',
-            text: data.error || 'Email verification link is invalid, expired, or already used.'
+            text: data.error || parsed.error || 'Email verification link is invalid, expired, or already used.'
           });
         }
       })
@@ -658,7 +720,8 @@ export default function App() {
     try {
       const res = await fetch('/api/system/reset', {
         method: 'POST',
-        headers: getAuthRequestHeaders()
+        headers: getAuthRequestHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ confirm: true })
       });
       if (res.ok) {
         addTerminalLog('info', `[SYSTEM] Database reset to initial baseline schema & data.`);
@@ -679,7 +742,8 @@ export default function App() {
     try {
       const res = await fetch('/api/system/clearLogs', {
         method: 'POST',
-        headers: getAuthRequestHeaders()
+        headers: getAuthRequestHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ confirm: true })
       });
       if (res.ok) {
         setLogs([]);
@@ -695,26 +759,81 @@ export default function App() {
 
   // Add rule
   const handleAddRule = async (current: string, next: string) => {
+    setRuleActionError(null);
+    const validation = validateMarkovRuleInput(current, next, rules);
+    if (!validation.valid) {
+      const msg = validation.formError || validation.currentError || validation.nextError || 'Invalid Markov rule input.';
+      setRuleActionError(msg);
+      addTerminalLog('error', `[SYSTEM] Rule validation rejected: ${msg}`);
+      return;
+    }
     try {
       const res = await fetch('/api/system/rules', {
         method: 'POST',
         headers: getAuthRequestHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ current_function: current, allowed_next_function: next })
+        body: JSON.stringify({ current_function: current.trim(), allowed_next_function: next.trim(), active: true })
       });
       if (res.ok) {
+        setNewRuleCurrent('');
+        setNewRuleNext('');
         await fetchOverview();
-        addTerminalLog('success', `[SYSTEM] Added sequential execution rule: ${current} -> ${next}`);
+        addTerminalLog('success', `[SYSTEM] Added sequential execution rule: ${current.trim()} -> ${next.trim()}`);
       } else {
         const d = await res.json().catch(() => ({}));
-        addTerminalLog('error', `[SYSTEM] Failed to add sequential rule: ${d.error || res.statusText}`);
+        const msg = d.error || res.statusText || 'Failed to add sequential rule.';
+        setRuleActionError(msg);
+        await fetchOverview();
+        addTerminalLog('error', `[SYSTEM] Failed to add sequential rule: ${msg}`);
       }
     } catch (err: any) {
-      addTerminalLog('error', `[SYSTEM] Add rule failed: ${err?.message || String(err)}`);
+      const msg = err?.message || String(err);
+      setRuleActionError(msg);
+      addTerminalLog('error', `[SYSTEM] Add rule failed: ${msg}`);
+    }
+  };
+
+  // Toggle rule active / pending verification status (strict server-persisted reconciliation, zero optimistic state)
+  const handleToggleRule = async (id: number, nextActive: boolean) => {
+    setRuleActionError(null);
+    setTogglingRuleId(id);
+    try {
+      const res = await fetch(`/api/system/rules/${id}`, {
+        method: 'PATCH',
+        headers: getAuthRequestHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ active: nextActive, expectedActive: !nextActive })
+      });
+      if (res.ok) {
+        const d = await res.json().catch(() => ({}));
+        if (d?.rule) {
+          setRules((prev) =>
+            prev.map((r) => (r.id === id ? { ...r, active: Boolean(d.rule.active) } : r))
+          );
+        }
+        await fetchOverview();
+        addTerminalLog(
+          'info',
+          `[SYSTEM] Rule ID #${id} deployment status updated to ${nextActive ? 'Active' : 'Pending Verification'}.`
+        );
+      } else {
+        const d = await res.json().catch(() => ({}));
+        const msg = d.error || res.statusText || `Failed to update rule #${id} status.`;
+        setRuleActionError(msg);
+        await fetchOverview();
+        addTerminalLog('error', `[SYSTEM] Failed to update rule #${id} status: ${msg}`);
+      }
+    } catch (err: any) {
+      const msg = err?.message || String(err);
+      setRuleActionError(msg);
+      await fetchOverview();
+      addTerminalLog('error', `[SYSTEM] Rule status update failed: ${msg}`);
+    } finally {
+      setTogglingRuleId(null);
     }
   };
 
   // Delete rule
   const handleDeleteRule = async (id: number) => {
+    setRuleActionError(null);
     try {
       const res = await fetch(`/api/system/rules/${id}`, {
         method: 'DELETE',
@@ -725,10 +844,15 @@ export default function App() {
         addTerminalLog('info', `[SYSTEM] Rule ID #${id} removed from architectural policy.`);
       } else {
         const d = await res.json().catch(() => ({}));
-        addTerminalLog('error', `[SYSTEM] Failed to remove rule #${id}: ${d.error || res.statusText}`);
+        const msg = d.error || res.statusText || `Failed to remove rule #${id}.`;
+        setRuleActionError(msg);
+        await fetchOverview();
+        addTerminalLog('error', `[SYSTEM] Failed to remove rule #${id}: ${msg}`);
       }
     } catch (err: any) {
-      addTerminalLog('error', `[SYSTEM] Rule removal failed: ${err?.message || String(err)}`);
+      const msg = err?.message || String(err);
+      setRuleActionError(msg);
+      addTerminalLog('error', `[SYSTEM] Rule removal failed: ${msg}`);
     }
   };
 
@@ -887,7 +1011,9 @@ export default function App() {
       return;
     }
 
-    // Atomically transition session state in React
+    // Atomically synchronize auth token store & transition session state in React
+    setActiveAuthToken(session.token);
+    setActiveAdminSessionId(session.adminSessionId || null);
     setCurrentSession(session);
     setSelectedUser(session.user.username);
 
@@ -1666,12 +1792,23 @@ export default function App() {
                 />
               ) : (
                 <div className="space-y-6 font-mono text-xs">
+                  {/* D1 Database Health Status Widget */}
+                  <D1ArchitectureStatusWidget refreshTrigger={logs.length} />
+
                   {/* Live Interactive Edge Topology Diagram */}
                   <EdgeTopologyGraphic
                     blockedCount={blockedCount}
                     totalRequests={logs.length}
                     isSimulating={isFiring}
                     onTriggerTestPacket={() => handleFirePipeline(selectedUser, selectedRoute)}
+                  />
+
+                  {/* Interactive D3-SVG Relational Schema Diagram (Users, AuditLogs, Rules) */}
+                  <D1SchemaDiagramD3
+                    usersCount={users.length}
+                    logsCount={logs.length}
+                    rulesCount={rules.length}
+                    rules={rules}
                   />
 
                   {/* Visual Multi-Layer Pipeline Flowchart */}
@@ -1724,84 +1861,168 @@ export default function App() {
                       <div>
                         <h3 className={`text-sm font-bold flex items-center gap-2 ${theme === 'light' ? 'text-slate-900' : 'text-white'}`}>
                           <Database className="w-4 h-4 text-blue-500" />
-                          Sequential Markov Transition Rules Matrix ({rules.length})
+                          Sequential Markov Transition Rules Matrix ({rules.filter((r) => r.active !== false).length}/{rules.length} Active)
                         </h3>
                         <p className="text-[11px] text-slate-400 mt-0.5">
-                          Defines allowed sequential invocation transitions. Non-whitelisted sequences trigger a +{policyConfig.sequenceViolationPenalty}% penalty.
+                          Defines allowed sequential invocation transitions. Non-whitelisted or pending rules trigger a +{policyConfig.sequenceViolationPenalty}% penalty.
                         </p>
                       </div>
-                      {currentSession.user.role !== 'Admin' && (
+                      {!isAdminSession && (
                         <span className="text-[10px] px-2 py-1 rounded bg-slate-800 text-slate-400 border border-slate-700">
                           Read-Only (Admin Managed)
                         </span>
                       )}
                     </div>
 
+                    {ruleActionError && (
+                      <div
+                        role="alert"
+                        data-testid="arch-rule-action-error"
+                        className="mb-3 px-3 py-2 rounded-lg border border-rose-500/40 bg-rose-950/30 text-rose-300 text-xs"
+                      >
+                        {ruleActionError}
+                      </div>
+                    )}
+
                     {/* Add Rule Form - Admin Only */}
-                    {currentSession.user.role === 'Admin' && (
-                      <div className={`p-4 rounded-xl border mb-4 flex flex-col sm:flex-row items-center gap-3 ${theme === 'light' ? 'bg-slate-50 border-slate-200' : 'bg-slate-950 border-slate-800'}`}>
-                        <div className="flex-1 w-full">
-                          <label className="block text-[10px] text-slate-400 uppercase font-bold mb-1">Current Function</label>
-                          <input
-                            type="text"
-                            value={newRuleCurrent}
-                            onChange={(e) => setNewRuleCurrent(e.target.value)}
-                            className={`w-full p-2 border rounded-lg text-xs ${theme === 'light' ? 'bg-white border-slate-300 text-slate-900' : 'bg-slate-900 border-slate-800 text-white'}`}
-                            placeholder="e.g. login, getDashboardMetrics"
-                          />
+                    {isAdminSession && (
+                      <div className={`p-4 rounded-xl border mb-4 ${theme === 'light' ? 'bg-slate-50 border-slate-200' : 'bg-slate-950 border-slate-800'}`}>
+                        <datalist id="arch-markov-function-patterns">
+                          {archFunctionSuggestions.map((fn) => (
+                            <option key={fn} value={fn} />
+                          ))}
+                        </datalist>
+                        <div className="flex flex-col sm:flex-row items-center gap-3">
+                          <div className="flex-1 w-full">
+                            <label className="block text-[10px] text-slate-400 uppercase font-bold mb-1">Current Function</label>
+                            <input
+                              type="text"
+                              list="arch-markov-function-patterns"
+                              value={newRuleCurrent}
+                              onChange={(e) => setNewRuleCurrent(e.target.value)}
+                              aria-invalid={newRuleCurrent.length > 0 && !archRuleValidation.currentValid}
+                              className={`w-full p-2 border rounded-lg text-xs ${
+                                newRuleCurrent.length > 0 && !archRuleValidation.currentValid
+                                  ? 'border-rose-500'
+                                  : theme === 'light'
+                                  ? 'border-slate-300'
+                                  : 'border-slate-800'
+                              } ${theme === 'light' ? 'bg-white text-slate-900' : 'bg-slate-900 text-white'}`}
+                              placeholder="e.g. login, getDashboardMetrics"
+                            />
+                          </div>
+                          <ArrowRight className="w-4 h-4 text-slate-500 shrink-0 hidden sm:block mt-4" />
+                          <div className="flex-1 w-full">
+                            <label className="block text-[10px] text-slate-400 uppercase font-bold mb-1">Allowed Next Function</label>
+                            <input
+                              type="text"
+                              list="arch-markov-function-patterns"
+                              value={newRuleNext}
+                              onChange={(e) => setNewRuleNext(e.target.value)}
+                              aria-invalid={(newRuleNext.length > 0 && !archRuleValidation.nextValid) || archRuleValidation.identical}
+                              className={`w-full p-2 border rounded-lg text-xs ${
+                                (newRuleNext.length > 0 && !archRuleValidation.nextValid) || archRuleValidation.identical
+                                  ? 'border-rose-500'
+                                  : theme === 'light'
+                                  ? 'border-slate-300'
+                                  : 'border-slate-800'
+                              } ${theme === 'light' ? 'bg-white text-slate-900' : 'bg-slate-900 text-white'}`}
+                              placeholder="e.g. viewSecurityLogs, deployWorkerCode"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            disabled={!archRuleValidation.valid}
+                            onClick={() => handleAddRule(newRuleCurrent, newRuleNext)}
+                            className="mt-4 px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold rounded-lg text-xs whitespace-nowrap flex items-center gap-1.5 shadow-sm"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            Add Transition Rule
+                          </button>
                         </div>
-                        <ArrowRight className="w-4 h-4 text-slate-500 shrink-0 hidden sm:block mt-4" />
-                        <div className="flex-1 w-full">
-                          <label className="block text-[10px] text-slate-400 uppercase font-bold mb-1">Allowed Next Function</label>
-                          <input
-                            type="text"
-                            value={newRuleNext}
-                            onChange={(e) => setNewRuleNext(e.target.value)}
-                            className={`w-full p-2 border rounded-lg text-xs ${theme === 'light' ? 'bg-white border-slate-300 text-slate-900' : 'bg-slate-900 border-slate-800 text-white'}`}
-                            placeholder="e.g. viewSecurityLogs, deployWorkerCode"
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => handleAddRule(newRuleCurrent, newRuleNext)}
-                          className="mt-4 px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-lg text-xs whitespace-nowrap flex items-center gap-1.5 shadow-sm"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          Add Transition Rule
-                        </button>
+                        {(newRuleCurrent.length > 0 || newRuleNext.length > 0) && !archRuleValidation.valid && (
+                          <p data-testid="arch-rule-validation-error" className="text-[11px] text-rose-500 mt-2">
+                            {archRuleValidation.formError ||
+                              (newRuleCurrent.length > 0 ? archRuleValidation.currentError : null) ||
+                              (newRuleNext.length > 0 ? archRuleValidation.nextError : null)}
+                          </p>
+                        )}
                       </div>
                     )}
 
                     {/* Rules List with Scrollbar */}
                     <div className="max-h-[360px] overflow-y-auto scrollbar-thin pr-1 divide-y divide-slate-200 dark:divide-slate-800">
-                      {rules.map((rule) => (
-                        <div key={rule.id} className="py-2.5 flex items-center justify-between">
-                          <div className="flex items-center gap-3">
-                            <span className="text-slate-500 font-mono text-[11px] tabular-nums">#{rule.id}</span>
-                            <code className={`px-2 py-0.5 rounded border ${
-                              theme === 'light'
-                                ? 'text-blue-700 bg-blue-50 border-blue-200'
-                                : 'text-blue-400 bg-blue-950/40 border-blue-500/20'
-                            }`}>{rule.current_function}</code>
-                            <ArrowRight className="w-3.5 h-3.5 text-slate-500" />
-                            <code className={`px-2 py-0.5 rounded border ${
-                              theme === 'light'
-                                ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
-                                : 'text-emerald-400 bg-emerald-950/40 border-emerald-500/20'
-                            }`}>{rule.allowed_next_function}</code>
+                      {rules.map((rule) => {
+                        const isRuleActive = rule.active !== false;
+                        return (
+                          <div key={rule.id} className="py-2.5 flex items-center justify-between gap-3">
+                            <div className="flex items-center gap-3 flex-wrap min-w-0">
+                              <span className="text-slate-500 font-mono text-[11px] tabular-nums">#{rule.id}</span>
+                              <code className={`px-2 py-0.5 rounded border ${
+                                theme === 'light'
+                                  ? 'text-blue-700 bg-blue-50 border-blue-200'
+                                  : 'text-blue-400 bg-blue-950/40 border-blue-500/20'
+                              }`}>{rule.current_function}</code>
+                              <ArrowRight className="w-3.5 h-3.5 text-slate-500" />
+                              <code className={`px-2 py-0.5 rounded border ${
+                                theme === 'light'
+                                  ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                                  : 'text-emerald-400 bg-emerald-950/40 border-emerald-500/20'
+                              }`}>{rule.allowed_next_function}</code>
+                              <span
+                                data-testid={`arch-rule-status-${rule.id}`}
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold uppercase border ${
+                                  isRuleActive
+                                    ? theme === 'light'
+                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                      : 'bg-emerald-950/40 text-emerald-400 border-emerald-500/30'
+                                    : theme === 'light'
+                                    ? 'bg-amber-50 text-amber-700 border-amber-200'
+                                    : 'bg-amber-950/40 text-amber-400 border-amber-500/30'
+                                }`}
+                              >
+                                <span className={`w-1.5 h-1.5 rounded-full ${isRuleActive ? 'bg-emerald-400' : 'bg-amber-400'}`} />
+                                {isRuleActive ? 'Active' : 'Pending Verification'}
+                              </span>
+                            </div>
+                            {isAdminSession && (
+                              <div className="flex items-center gap-2.5 shrink-0">
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  aria-checked={isRuleActive}
+                                  aria-label={`Toggle rule ${rule.current_function} to ${rule.allowed_next_function}`}
+                                  data-testid={`arch-rule-toggle-${rule.id}`}
+                                  disabled={togglingRuleId === rule.id}
+                                  onClick={() => handleToggleRule(rule.id, !isRuleActive)}
+                                  title={isRuleActive ? 'Set to Pending Verification' : 'Activate rule'}
+                                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus:outline-none disabled:opacity-50 ${
+                                    isRuleActive
+                                      ? 'bg-emerald-500 border-emerald-400'
+                                      : theme === 'light'
+                                      ? 'bg-slate-300 border-slate-400'
+                                      : 'bg-slate-700 border-slate-600'
+                                  }`}
+                                >
+                                  <span
+                                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                                      isRuleActive ? 'translate-x-4' : 'translate-x-0.5'
+                                    }`}
+                                  />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteRule(rule.id)}
+                                  className="p-1 text-slate-500 hover:text-rose-400 transition-colors"
+                                  title="Delete rule"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            )}
                           </div>
-                          {currentSession.user.role === 'Admin' && (
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteRule(rule.id)}
-                              className="p-1 text-slate-500 hover:text-rose-400 transition-colors"
-                              title="Delete rule"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 </div>
@@ -2027,6 +2248,9 @@ export default function App() {
         rules={rules}
         onAddRule={handleAddRule}
         onDeleteRule={handleDeleteRule}
+        onToggleRule={handleToggleRule}
+        isAdmin={isAdminSession}
+        actionError={ruleActionError}
       />
 
       <CloudGuideModal

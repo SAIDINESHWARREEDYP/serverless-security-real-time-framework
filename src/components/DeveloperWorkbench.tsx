@@ -15,12 +15,17 @@ import {
   Bot,
   FileCode,
   ArrowRight,
-  Sparkles
+  Sparkles,
+  Mail,
+  Send
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import { AuthSession, FunctionRule, SecurityAuditLog } from '../types.ts';
 import { AICloudThreatShield } from './AICloudThreatShield.tsx';
 import { useTheme } from '../context/ThemeContext.tsx';
+import { getAuthRequestHeaders } from '../utils/authTokenStore.ts';
+import { getGmailAccessToken } from '../utils/gmailMfaDelivery.ts';
+import { parseApiJsonSafe } from '../utils/safeApiJson.ts';
 
 interface DeveloperWorkbenchProps {
   currentSession: AuthSession;
@@ -45,6 +50,10 @@ export const DeveloperWorkbench: React.FC<DeveloperWorkbenchProps> = ({
   const [lastResponse, setLastResponse] = useState<any | null>(null);
   const [executionTime, setExecutionTime] = useState<number | null>(null);
   const [isExecuting, setIsExecuting] = useState(false);
+
+  const [isTestingSmtp, setIsTestingSmtp] = useState(false);
+  const [smtpTestResult, setSmtpTestResult] = useState<any | null>(null);
+  const [smtpTestError, setSmtpTestError] = useState<string | null>(null);
 
   // Filter logs to developer's events
   const developerLogs = logs.filter(
@@ -100,6 +109,39 @@ export const DeveloperWorkbench: React.FC<DeveloperWorkbenchProps> = ({
     } finally {
       setExecutionTime(Math.round(performance.now() - start));
       setIsExecuting(false);
+    }
+  };
+
+  const handleRunSmtpConnectivityTest = async () => {
+    setIsTestingSmtp(true);
+    setSmtpTestError(null);
+    try {
+      const headers = getAuthRequestHeaders({
+        'Content-Type': 'application/json',
+        ...(currentSession?.token ? { Authorization: `Bearer ${currentSession.token}` } : {})
+      });
+      const transientToken = getGmailAccessToken();
+      if (transientToken) {
+        headers['X-Gmail-Access-Token'] = transientToken;
+      }
+
+      const res = await fetch('/api/auth/email/connectivity-test', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({})
+      });
+      const parsed = await parseApiJsonSafe(res);
+      const data = parsed.data || {};
+      if (parsed.isHtmlFallback || (!parsed.ok && !data?.apiVerification)) {
+        setSmtpTestResult(null);
+        setSmtpTestError(data?.error || parsed.error || `Connectivity test returned HTTP ${res.status}`);
+      } else {
+        setSmtpTestResult({ ...data, httpStatus: res.status });
+      }
+    } catch (err: any) {
+      setSmtpTestError(err?.message || 'Network error executing SMTP / Gmail API connectivity probe.');
+    } finally {
+      setIsTestingSmtp(false);
     }
   };
 
@@ -305,6 +347,136 @@ export const DeveloperWorkbench: React.FC<DeveloperWorkbenchProps> = ({
                   </div>
                 ))}
               </div>
+            </div>
+
+            {/* SMTP / Gmail API Connectivity Test Utility */}
+            <div
+              data-testid="smtp-connectivity-test-card"
+              className={`border rounded-xl p-5 font-mono text-xs ${
+                isLight ? 'bg-white border-slate-200 shadow-xs' : 'bg-slate-900/90 border-slate-800'
+              }`}
+            >
+              <div
+                className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 mb-4 border-b ${
+                  isLight ? 'border-slate-200' : 'border-slate-800'
+                }`}
+              >
+                <div>
+                  <span className={`font-bold flex items-center gap-2 ${isLight ? 'text-slate-900' : 'text-white'}`}>
+                    <Mail className={`w-4 h-4 ${isLight ? 'text-blue-600' : 'text-blue-400'}`} />
+                    SMTP &amp; Gmail API Connectivity Diagnostic
+                  </span>
+                  <p className={`text-[11px] mt-1 ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
+                    Triggers server-side delivery probe to designated mailbox (<code className="font-semibold">saidineshreddyp255@gmail.com</code>) and reports separate API vs. inbox delivery truth.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="btn-run-smtp-connectivity-test"
+                  onClick={handleRunSmtpConnectivityTest}
+                  disabled={isTestingSmtp}
+                  className="flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs whitespace-nowrap shrink-0 transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  <Send className={`w-3.5 h-3.5 ${isTestingSmtp ? 'animate-pulse' : ''}`} />
+                  <span>{isTestingSmtp ? 'Running Probe...' : 'Run SMTP Connectivity Test'}</span>
+                </button>
+              </div>
+
+              {smtpTestError && (
+                <div
+                  data-testid="smtp-connectivity-error"
+                  className={`p-3 rounded-lg border text-[11px] mb-3 ${
+                    isLight ? 'bg-rose-50 border-rose-200 text-rose-800' : 'bg-rose-950/30 border-rose-500/30 text-rose-300'
+                  }`}
+                >
+                  {smtpTestError}
+                </div>
+              )}
+
+              {smtpTestResult?.apiVerification ? (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {/* Block 1: Server API Execution Response */}
+                  <div
+                    data-testid="connectivity-api-verification"
+                    className={`p-3.5 rounded-lg border space-y-2 ${
+                      smtpTestResult.apiVerification.statusLabel === 'PROVIDER_ACCEPTED'
+                        ? isLight
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                          : 'bg-emerald-950/25 border-emerald-500/30 text-emerald-100'
+                        : isLight
+                        ? 'bg-rose-50 border-rose-200 text-rose-900'
+                        : 'bg-rose-950/25 border-rose-500/30 text-rose-100'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-bold uppercase tracking-wider">
+                        1. API Call Verification
+                      </span>
+                      <span data-testid="connectivity-api-status" className="text-[11px] font-bold">
+                        {smtpTestResult.apiVerification.statusLabel}
+                      </span>
+                    </div>
+                    <div className="text-[11px] space-y-1">
+                      <div>
+                        Provider: <strong>{smtpTestResult.apiVerification.provider}</strong> · HTTP{' '}
+                        <span className="tabular-nums font-bold">{smtpTestResult.apiVerification.httpStatus}</span>
+                      </div>
+                      {smtpTestResult.apiVerification.providerMessageId && (
+                        <div className="truncate">
+                          Message ID: <code>{smtpTestResult.apiVerification.providerMessageId}</code>
+                        </div>
+                      )}
+                      {smtpTestResult.apiVerification.errorCode && (
+                        <div>
+                          Error Code: <code>{smtpTestResult.apiVerification.errorCode}</code>
+                        </div>
+                      )}
+                      <div className={`text-[10px] pt-1 ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
+                        {smtpTestResult.apiVerification.providerResponse}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Block 2: Actual Mailbox Delivery Expectation */}
+                  <div
+                    data-testid="connectivity-mailbox-expectation"
+                    className={`p-3.5 rounded-lg border space-y-2 ${
+                      smtpTestResult.mailboxDeliveryExpectation?.state === 'MANUAL_INBOX_CONFIRMATION_REQUIRED'
+                        ? isLight
+                          ? 'bg-amber-50 border-amber-200 text-amber-950'
+                          : 'bg-amber-950/25 border-amber-500/30 text-amber-100'
+                        : isLight
+                        ? 'bg-slate-50 border-slate-200 text-slate-800'
+                        : 'bg-slate-950 border-slate-800 text-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-bold uppercase tracking-wider">
+                        2. Mailbox Delivery Expectation
+                      </span>
+                      <span data-testid="connectivity-mailbox-state" className="text-[11px] font-bold">
+                        {smtpTestResult.mailboxDeliveryExpectation?.state || 'NOT_DELIVERED'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] space-y-1">
+                      <div>
+                        Recipient: <code>{smtpTestResult.mailboxDeliveryExpectation?.designatedRecipient || smtpTestResult.designatedRecipient || 'saidineshreddyp255@gmail.com'}</code>
+                      </div>
+                      <div>
+                        Inbox Delivery Verified: <strong>{smtpTestResult.mailboxDeliveryExpectation?.verified ? 'YES' : 'NO (External Check Required)'}</strong>
+                      </div>
+                      <p className={`text-[10px] pt-1 ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>
+                        {smtpTestResult.mailboxDeliveryExpectation?.note}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <p className={`text-[11px] ${isLight ? 'text-slate-500' : 'text-slate-400'}`}>
+                  Click &ldquo;Run SMTP Connectivity Test&rdquo; to invoke the server-side email transport (`POST /api/auth/email/connectivity-test`) and inspect both provider API acceptance and mailbox delivery expectations separately.
+                </p>
+              )}
             </div>
           </div>
 

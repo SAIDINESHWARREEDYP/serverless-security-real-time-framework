@@ -53,6 +53,7 @@ import { GmailMfaDispatchCard } from './GmailMfaDispatchCard.tsx';
 import { AdminSecurityLayerPanel } from './AdminSecurityLayerPanel.tsx';
 import { getGmailAccessToken } from '../utils/gmailMfaDelivery.ts';
 import { parseApiJsonSafe } from '../utils/safeApiJson.ts';
+import { normalizeExactGmailRedirectUri } from '../utils/gmailOAuthCrypto.ts';
 import { useTheme } from '../context/ThemeContext.tsx';
 
 interface AdminCommandCenterProps {
@@ -151,10 +152,15 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
         parseApiJsonSafe(reqRes),
         parseApiJsonSafe(logRes)
       ]);
+      const errors: string[] = [];
+
       if (cfgParsed.ok && cfgParsed.data?.success) {
         setAdminEmailConfig(cfgParsed.data.config);
         setEmailProviderStatus(cfgParsed.data.providerStatus);
+      } else {
+        errors.push(cfgParsed.data?.error || cfgParsed.error || `Admin email config check failed (HTTP ${cfgParsed.status}).`);
       }
+
       if (gmailParsed.ok && gmailParsed.data?.success) {
         setGmailSenderStatus(gmailParsed.data.gmailSender);
         if (gmailParsed.data.providerStatus) {
@@ -163,15 +169,31 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
         if (gmailParsed.data.gmailSender?.connected) {
           setPendingOAuthUrl(null);
         }
+      } else {
+        errors.push(gmailParsed.data?.error || gmailParsed.error || `Gmail OAuth status check failed (HTTP ${gmailParsed.status}).`);
       }
+
       if (reqParsed.ok && reqParsed.data?.success && Array.isArray(reqParsed.data.requests)) {
         setEmailRequests(reqParsed.data.requests);
+      } else {
+        errors.push(reqParsed.data?.error || reqParsed.error || `Email queue fetch failed (HTTP ${reqParsed.status}).`);
       }
+
       if (logParsed.ok && logParsed.data?.success && Array.isArray(logParsed.data.records)) {
         setEmailDeliveryLogs(logParsed.data.records);
+      } else {
+        errors.push(logParsed.data?.error || logParsed.error || `Delivery logs fetch failed (HTTP ${logParsed.status}).`);
       }
-    } catch {
-      // ignore transient error
+
+      if (errors.length > 0) {
+        const uniqueErrors = Array.from(new Set(errors));
+        setEmailGovNotice({ type: 'error', text: uniqueErrors[0] });
+      }
+    } catch (err: any) {
+      setEmailGovNotice({
+        type: 'error',
+        text: err?.message || 'Network exception while refreshing Email Governance queue.'
+      });
     } finally {
       setEmailGovLoading(false);
     }
@@ -312,14 +334,49 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
   };
 
   const handleCopyRedirectUri = async (uri: string) => {
+    const cleanUri = normalizeExactGmailRedirectUri(uri);
+    if (!cleanUri) {
+      setEmailGovNotice({
+        type: 'error',
+        text: 'Invalid Gmail OAuth callback URL format. Expected exact path /api/oauth/gmail/callback.'
+      });
+      return;
+    }
+    let copied = false;
     try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard) {
-        await navigator.clipboard.writeText(uri);
-        setCopiedRedirectUri(uri);
-        setTimeout(() => setCopiedRedirectUri(null), 1800);
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(cleanUri);
+        copied = true;
       }
     } catch {
-      // ignore clipboard restrictions
+      copied = false;
+    }
+
+    if (!copied && typeof document !== 'undefined') {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = cleanUri;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        ta.style.pointerEvents = 'none';
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (copied) {
+      setCopiedRedirectUri(cleanUri);
+      setTimeout(() => setCopiedRedirectUri(null), 1800);
+    } else {
+      setEmailGovNotice({
+        type: 'error',
+        text: `Clipboard write blocked in browser context. Manually copy the exact callback URI: ${cleanUri}`
+      });
     }
   };
 
@@ -742,10 +799,17 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
   const handleVerifyD1Database = async () => {
     setD1Status('testing');
     try {
-      const res = await fetch('/api/system/overview');
+      const res = await fetch('/api/system/overview', {
+        headers: getAuthRequestHeaders({
+          Accept: 'application/json',
+          ...(currentSession?.token ? { Authorization: `Bearer ${currentSession.token}` } : {})
+        })
+      });
       if (res.ok) {
         setD1Status('verified');
         onAddTerminalLog('success', `[D1 DATABASE] SQLite relational schema & ACID constraints verified.`);
+      } else {
+        setD1Status('idle');
       }
     } catch {
       setD1Status('idle');
@@ -2050,12 +2114,19 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
               }`}>
                 {adminEmailConfig?.ownershipVerified ? 'OWNERSHIP VERIFIED' : 'VERIFICATION PENDING'}
               </span>
-              <span className={`px-2 py-0.5 rounded border ${
-                emailProviderStatus?.configured
-                  ? isLight ? 'bg-blue-50 border-blue-200 text-blue-700' : 'bg-blue-500/15 border-blue-500/35 text-blue-300'
-                  : isLight ? 'bg-slate-100 border-slate-300 text-slate-600' : 'bg-slate-900 border-slate-700 text-slate-400'
-              }`}>
-                Provider: {emailProviderStatus?.configuredProvider || emailProviderStatus?.activeProvider || 'unconfigured'}
+              <span
+                data-testid="admin-email-provider-badge"
+                className={`px-2 py-0.5 rounded border ${
+                  emailProviderStatus?.configured
+                    ? isLight ? 'bg-blue-50 border-blue-200 text-blue-700' : 'bg-blue-500/15 border-blue-500/35 text-blue-300'
+                    : isLight ? 'bg-slate-100 border-slate-300 text-slate-600' : 'bg-slate-900 border-slate-700 text-slate-400'
+                }`}
+              >
+                {emailProviderStatus?.configured
+                  ? `Provider: ${emailProviderStatus.configuredProvider || emailProviderStatus.activeProvider || 'configured'}`
+                  : emailProviderStatus?.resendConfigured && !emailProviderStatus?.emailFromConfigured
+                  ? 'Provider: Not configured (Resend incomplete)'
+                  : 'Provider: Not configured'}
               </span>
             </div>
           </div>
@@ -2296,21 +2367,34 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
                 !(gmailSenderStatus?.recommendedRedirectUris || []).includes(gmailSenderStatus.callbackUrl)
                   ? [gmailSenderStatus.callbackUrl]
                   : [])
-              ].map((uri: string) => (
+              ].map((rawUri: string) => {
+                const uri = normalizeExactGmailRedirectUri(rawUri) || String(rawUri || '').trim();
+                return (
                 <div key={uri} className="flex items-center justify-between gap-2 font-mono text-[10px]">
-                  <span className="truncate">{uri}</span>
+                  <code
+                    data-testid="gmail-redirect-uri-text"
+                    onCopy={(e) => {
+                      e.preventDefault();
+                      e.clipboardData?.setData('text/plain', uri);
+                    }}
+                    className="truncate select-all flex-1 min-w-0 block"
+                  >
+                    {uri}
+                  </code>
                   <button
                     type="button"
+                    data-testid="btn-copy-gmail-redirect-uri"
                     onClick={() => handleCopyRedirectUri(uri)}
-                    className={`px-2 py-0.5 rounded border shrink-0 flex items-center gap-1 cursor-pointer ${
+                    className={`px-2 py-0.5 rounded border shrink-0 flex items-center gap-1 cursor-pointer select-none ${
                       isLight ? 'bg-white border-slate-300 text-slate-700' : 'bg-slate-950 border-slate-700 text-slate-300'
                     }`}
                   >
                     {copiedRedirectUri === uri ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
-                    <span>{copiedRedirectUri === uri ? 'Copied' : 'Copy'}</span>
+                    <span className="select-none">{copiedRedirectUri === uri ? 'Copied' : 'Copy'}</span>
                   </button>
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 
@@ -2471,10 +2555,10 @@ export const AdminCommandCenter: React.FC<AdminCommandCenterProps> = ({
                     <strong className={rec.delivery_status === 'SENT' ? 'text-emerald-500' : 'text-rose-500'}>
                       [{rec.delivery_status}]
                     </strong>{' '}
-                    {rec.purpose} → {rec.recipient_masked} ({rec.provider})
+                    {rec.purpose} → {rec.masked_email || rec.recipient_masked || 'masked-recipient'} ({rec.provider})
                   </span>
                   <span className="text-[10px] text-slate-500">
-                    {rec.provider_message_id ? `Ref: ${rec.provider_message_id}` : rec.error_message || ''}
+                    {rec.provider_message_id ? `Ref: ${rec.provider_message_id}` : rec.error_detail || rec.error_message || ''}
                   </span>
                 </div>
               ))}

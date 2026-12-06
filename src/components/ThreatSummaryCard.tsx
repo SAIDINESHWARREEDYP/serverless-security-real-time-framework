@@ -30,6 +30,11 @@ export const ThreatSummaryCard: React.FC<ThreatSummaryCardProps> = ({ logs }) =>
   const [threatSearch, setThreatSearch] = useState('');
   const [selectedPrincipal, setSelectedPrincipal] = useState<string>('ALL');
 
+  const toFiniteRisk = (val: unknown): number => {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.min(Math.max(n, 0), 100) : 0;
+  };
+
   const {
     criticalBlocks,
     criticalCount,
@@ -40,18 +45,19 @@ export const ThreatSummaryCard: React.FC<ThreatSummaryCardProps> = ({ logs }) =>
     affectedPrincipals,
     totalBlocks
   } = useMemo(() => {
-    // Critical audit blocks: risk > 75 and BLOCKED
-    const critical = logs.filter((l) => l.calculated_risk >= 75 && l.status === 'BLOCKED');
-    const allBlocks = logs.filter((l) => l.status === 'BLOCKED');
+    const safeLogs = Array.isArray(logs) ? logs : [];
+    // Critical audit blocks: risk >= 75 and BLOCKED
+    const critical = safeLogs.filter((l) => toFiniteRisk(l?.calculated_risk) >= 75 && l?.status === 'BLOCKED');
+    const allBlocks = safeLogs.filter((l) => l?.status === 'BLOCKED');
 
     // Average threat level across all evaluated requests
-    const avgOverall = logs.length > 0
-      ? Math.round(logs.reduce((sum, l) => sum + l.calculated_risk, 0) / logs.length)
+    const avgOverall = safeLogs.length > 0
+      ? Math.round(safeLogs.reduce((sum, l) => sum + toFiniteRisk(l?.calculated_risk), 0) / safeLogs.length)
       : 0;
 
     // Average risk among critical blocks
     const avgCrit = critical.length > 0
-      ? Math.round(critical.reduce((sum, l) => sum + l.calculated_risk, 0) / critical.length)
+      ? Math.round(critical.reduce((sum, l) => sum + toFiniteRisk(l?.calculated_risk), 0) / critical.length)
       : 0;
 
     // Threat condition classification
@@ -101,21 +107,23 @@ export const ThreatSummaryCard: React.FC<ThreatSummaryCardProps> = ({ logs }) =>
 
   // Filtered threat events for the embedded inspector
   const filteredThreatEvents = useMemo(() => {
-    return logs.filter((l) => {
+    const safeLogs = Array.isArray(logs) ? logs : [];
+    return safeLogs.filter((l) => {
+      const risk = toFiniteRisk(l?.calculated_risk);
       // Filter mode
-      if (filterMode === 'CRITICAL' && l.calculated_risk < 75) return false;
-      if (filterMode === 'SUSPICIOUS' && (l.calculated_risk < 30 || l.calculated_risk >= 75)) return false;
-      if (filterMode === 'NOMINAL' && l.calculated_risk >= 30) return false;
+      if (filterMode === 'CRITICAL' && risk < 75) return false;
+      if (filterMode === 'SUSPICIOUS' && (risk < 30 || risk >= 75)) return false;
+      if (filterMode === 'NOMINAL' && risk >= 30) return false;
 
       // Principal filter
-      if (selectedPrincipal !== 'ALL' && l.username !== selectedPrincipal) return false;
+      if (selectedPrincipal !== 'ALL' && l?.username !== selectedPrincipal) return false;
 
       // Search text
       if (threatSearch.trim()) {
         const q = threatSearch.toLowerCase();
-        const matchesUser = l.username.toLowerCase().includes(q);
-        const matchesFn = l.requested_function.toLowerCase().includes(q);
-        const matchesReason = l.reason.toLowerCase().includes(q);
+        const matchesUser = (l?.username || '').toLowerCase().includes(q);
+        const matchesFn = (l?.requested_function || '').toLowerCase().includes(q);
+        const matchesReason = (l?.reason || '').toLowerCase().includes(q);
         if (!matchesUser && !matchesFn && !matchesReason) return false;
       }
 
@@ -125,11 +133,13 @@ export const ThreatSummaryCard: React.FC<ThreatSummaryCardProps> = ({ logs }) =>
 
   const StatusIcon = threatCondition.icon;
 
-  // Calculate SVG arc strokeDashoffset for circular risk dial
+  // Calculate SVG arc strokeDashoffset for circular risk dial (strictly finite)
   const gaugeRadius = 38;
   const gaugeCircumference = 2 * Math.PI * gaugeRadius;
-  // Use half-circle (180 deg) or 3/4 circle
-  const dashoffset = gaugeCircumference - (Math.min(avgThreatLevel, 100) / 100) * (gaugeCircumference * 0.75);
+  const safeThreatPercent = Number.isFinite(avgThreatLevel) ? Math.min(Math.max(avgThreatLevel, 0), 100) : 0;
+  // Use 3/4 circle dial
+  const rawDashoffset = gaugeCircumference - (safeThreatPercent / 100) * (gaugeCircumference * 0.75);
+  const dashoffset = Number.isFinite(rawDashoffset) ? rawDashoffset : gaugeCircumference;
 
   return (
     <section

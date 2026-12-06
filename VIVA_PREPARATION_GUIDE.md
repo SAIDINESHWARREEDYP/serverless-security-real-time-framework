@@ -22,7 +22,7 @@ This viva preparation guide contains **42 rigorous, highly defensible questions 
 ### Q2: What is the IEEE Access 2025 *BAMBDA* paper, and how does your project build upon it?
 **Answer:** The *BAMBDA* paper (*Changhee Shin, Bom Kim, and Seungsoo Lee, "BAMBDA: A Real-Time Verification Framework for Serverless Computing," IEEE Access, vol. 13, pp. 90896–90911, 2025, DOI: 10.1109/ACCESS.2025.3572729*) proposed automated code injection and centralized log-group analysis to verify temporal safety and liveness properties in AWS Lambda workflows, reporting an 8.12% runtime overhead under warm-start conditions.
 Our project investigates an alternative in-line gateway architecture designed for edge runtimes (Cloudflare Workers with Cloudflare D1) and Node.js microservices. Our independently developed contributions include:
-- An in-line 15-step verification pipeline intercepting requests prior to function handler invocation, with measured empirical Node.js Express benchmarks of **0.586 ms** mean isolated pipeline latency (median 0.499 ms, p95 0.822 ms) and **1.741 ms** mean end-to-end HTTP verification latency (median 1.535 ms, p95 4.346 ms).
+- An in-line 15-step verification pipeline intercepting requests prior to function handler invocation, with measured empirical Node.js + isolated WAL SQLite benchmarks of **2.524 ms p50 (`4.069 ms` mean)** isolated pipeline latency, **1.861 ms p50 (`2.280 ms` mean)** Express gateway header latency, and **5.174 ms p50 (`7.083 ms` mean)** end-to-end HTTP ALLOW verification latency (`5.545 ms` p50 on SSRF `403` block).
 - Native Zero-Trust identity management: PBKDF2-SHA512 hashing (100,000 rounds), laptop-accessible single-use SHA-256 recovery-code enrollment and verification, optional RFC 6238 TOTP MFA with replay prevention, and strict HS256 JWT validation.
 - Stateful real-time session revocation backed by relational SQL persistence.
 - Deterministic rule-based workflow transition checking (`function_rules`) to prevent unauthorized lateral jumps.
@@ -119,7 +119,7 @@ Our framework validates that the `sessionId` is active and verifies effective pe
 **Answer:** Input validation and injection detection are fast, deterministic heuristic operations ($380\mu\text{s}$) that do not require state transitions. If an attacker submits a malformed or malicious payload, it is rejected immediately at Step 7, avoiding unnecessary state transitions or polluting the Markov state history.
 
 ### Q17: What is the measured latency of your 15-step pipeline, and how does it relate to *BAMBDA*?
-**Answer:** Local workspace measurements on Node.js Express + `node:sqlite` yielded **0.586 ms mean** (median 0.499 ms, p95 0.822 ms) across 200 isolated pipeline calls and **1.741 ms mean** (median 1.535 ms) across 20 live `POST /api/v1/verify/invoke` HTTP requests. Rather than claiming an invented millisecond figure for *BAMBDA*, we cite Shin et al.'s published metric (**8.12% warm-start execution overhead**) and differentiate our architecture by synchronous in-line perimeter enforcement.
+**Answer:** Local workspace measurements (`npm run benchmark`) on Node.js Express + isolated `/tmp` `node:sqlite` WAL yielded **2.524 ms p50 / 4.069 ms mean** across 200 isolated pipeline calls, **1.861 ms p50 / 2.280 ms mean** server-side gateway header overhead (`X-Verification-Latency-MS`), and **5.174 ms p50 / 7.083 ms mean** across 50 live `POST /api/v1/verify/invoke` ALLOW HTTP requests (`5.545 ms` p50 on SSRF `403` blocks). Rather than claiming an invented millisecond figure for *BAMBDA*, we cite Shin et al.'s published metric (**8.12% warm-start execution overhead**) and differentiate our architecture by synchronous in-line perimeter enforcement.
 
 ### Q18: What is Function Lifecycle Verification (Step 8), and what states are supported?
 **Answer:** Serverless functions undergo continuous lifecycle changes. Supported states are:
@@ -218,7 +218,7 @@ where $R_k$ is the canonical serialized record payload ($T_k, U_k, A_k, R_k, D_k
 ## Domain 8: Testing, Verification & Defense Strategy
 
 ### Q31: How many automated tests exist in your test suite, and what is the pass rate?
-**Answer:** The test suite contains **44 automated test cases/sections** across **6 dedicated suites** (`auth-security.test.ts`, `rbac-security.test.ts`, `verification-pipeline.test.ts`, `security-hardening.test.ts`, `identity-credentials-workflow.test.ts`, and `migration-and-hardening.test.ts`), executing via `npm test` with a **100% pass rate (44 / 44)**.
+**Answer:** The project runs **16 comprehensive TypeScript test suites** via `npm test` (including core baseline auth, RBAC, 15-step pipeline, security hardening, identity governance, recovery-code/Worker migration, realtime SSE/UI, anchor epoch baseline, telemetry/AI fail-closed, Email MFA governance, Admin DO/Break-Glass/Honeypot layer, secret/bundle scanning, Gmail OAuth AES-256-GCM rotation, and security remediation R1–R3 + diagnostics), executing with a **16 / 16 (100%) pass rate** against isolated `/tmp/*.sqlite` databases.
 
 ### Q32: How did you test SQL injection resilience?
 **Answer:** We submitted SQL injection payloads (`' OR '1'='1`, tautologies, union probes) to the 15-step threat scanner and verified that all SQLite and Worker D1 database queries use parameterized prepared statements (`db.prepare().bind()`), treating inputs strictly as bound data.
@@ -227,10 +227,10 @@ where $R_k$ is the canonical serialized record payload ($T_k, U_k, A_k, R_k, D_k
 **Answer:** Payloads containing shell injection commands (`; /bin/sh`), IMDS SSRF URLs (`169.254.169.254`), prompt injection, SQLi, and insecure deserialization were tested in `test/security-hardening.test.ts` and `test/verification-pipeline.test.ts` and consistently denied fail-closed.
 
 ### Q34: What is the Developer Workbench, and how does it support policy simulation?
-**Answer:** The Developer Workbench is an interactive testing environment within the frontend that allows developers and security teams to inspect active tokens and execute test invocations against `/api/v1/verify/invoke`, observing real-time verification latency, risk scoring, and decision gates.
+**Answer:** The Developer Workbench is an interactive testing environment within the frontend that allows developers and security teams to inspect active tokens and execute test invocations against `/api/v1/verify/invoke`, observing real-time verification latency, risk scoring, and decision gates, plus triggering the separated **Run SMTP Connectivity Test** probe.
 
-### Q35: If an examiner asks: "Is your system really real-time if live HTTP verification averages 1.74 ms?", how do you answer?
-**Answer:** Yes. Core 15-step verification averages **0.586 ms** isolated and **1.741 ms** across the full HTTP + SQLite audit path—well under human perceptual latency (100 ms) and synchronous *before* handler execution rather than waiting on asynchronous post-hoc log ingestion.
+### Q35: If an examiner asks: "Is your system really real-time if live HTTP verification averages ~7.08 ms RTT?", how do you answer?
+**Answer:** Yes. Core 15-step verification executes at **1.861 ms p50 (`2.280 ms` mean)** server-side HTTP gateway overhead (**2.524 ms p50** isolated pipeline, **5.174 ms p50** end-to-end TCP HTTP round-trip)—well under human perceptual latency (100 ms) and synchronous *before* handler execution rather than waiting on asynchronous post-hoc log ingestion.
 
 ### Q36: How does the framework prevent false positives on legitimate traffic?
 **Answer:** Authorized calls with valid claims, permitted RBAC roles, valid workflow transitions, and normal request rates pass Steps 1–13 with base risk scores below `maxRiskThreshold` (default 75%), as verified in Scenario 1 of `test/verification-pipeline.test.ts` and live HTTP testing.
@@ -246,13 +246,13 @@ where $R_k$ is the canonical serialized record payload ($T_k, U_k, A_k, R_k, D_k
 
 ### Q40: What are the primary academic contributions of this capstone project?
 **Answer:**
-1. Demonstrating synchronous 15-step in-line security verification in **0.586 ms** (pipeline) / **1.741 ms** (full HTTP API) prior to serverless handler execution.
+1. Demonstrating synchronous 15-step in-line security verification in **2.524 ms p50** (isolated pipeline) / **1.861 ms p50** (HTTP gateway header) / **5.174 ms p50** (end-to-end HTTP ALLOW RTT) prior to serverless handler execution.
 2. Designing and verifying a **laptop-only SHA-256 recovery-code MFA workflow** (atomic transaction & D1 CAS concurrency controls) alongside optional RFC 6238 TOTP so users never depend on mobile phones or unconfigured SMS gateways.
 3. Integrating **tamper-evident SHA-256 hash chaining** and fail-closed containment (`DENY` on pipeline fault, `503` on missing D1 binding).
-4. Validating the complete architecture across **44 automated tests in 6 suites**.
+4. Validating the complete architecture across **16 automated test suites (`npm test`)** using isolated `/tmp/*.sqlite` databases.
 
 ### Q41: How do you handle clock drift between edge nodes and authenticator apps for TOTP?
 **Answer:** The optional RFC 6238 TOTP mode uses 30-second steps checking $C_0$, $C_{-1}$, and $C_{+1}$ while blocking step replay via `last_totp_step`. Users without an authenticator app use laptop-only recovery codes with zero clock sensitivity.
 
 ### Q42: Summarize your capstone project in two sentences for the external examiner.
-**Answer:** "We designed and implemented an integrated real-time security verification framework that enforces a 15-step in-line defense pipeline prior to serverless handler execution, measuring 0.586 ms isolated overhead and 1.741 ms full HTTP latency. Grounded in comparative analysis against IEEE Access *BAMBDA* [1], it delivers PBKDF2-SHA512 security, laptop-accessible recovery-code MFA plus optional TOTP, strict HS256 JWT checks, RBAC, deterministic sequence validation, and SHA-256 hash-chained audit logging verified across 44 automated tests."
+**Answer:** "We designed and implemented an integrated real-time security verification framework that enforces a 15-step in-line defense pipeline prior to serverless handler execution, measuring 2.524 ms p50 isolated pipeline overhead, 1.861 ms p50 gateway HTTP header latency, and 5.174 ms p50 full HTTP round-trip latency. Grounded in comparative analysis against IEEE Access *BAMBDA* [1], it delivers PBKDF2-SHA512 security, laptop-accessible recovery-code MFA plus optional TOTP, strict HS256 JWT checks, RBAC, deterministic sequence validation, and SHA-256 hash-chained audit logging verified across 16 automated test suites."

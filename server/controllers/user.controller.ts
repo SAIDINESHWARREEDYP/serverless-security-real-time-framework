@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { Request, Response } from 'express';
 import { userRepository } from '../repositories/user.repository.ts';
 import { auditRepository } from '../repositories/audit.repository.ts';
+import { sessionRepository } from '../repositories/session.repository.ts';
 
 const ALLOWED_ROLES = new Set([
   'Admin',
@@ -24,9 +25,21 @@ export const userController = {
 
   getUserById(req: Request, res: Response) {
     const { id } = req.params;
+    const caller = req.user;
+    if (!caller) {
+      return res.status(401).json({ error: 'Unauthorized: Valid authenticated session required.' });
+    }
     const user = userRepository.findById(id) || userRepository.findByUsername(id);
     if (!user) {
       return res.status(404).json({ error: `User '${id}' not found.` });
+    }
+    const isSelf =
+      caller.id === user.id || caller.username.toLowerCase() === user.username.toLowerCase();
+    const canInspectAny = ['Admin', 'Administrator', 'Super Administrator', 'Security Administrator', 'Security Analyst', 'Auditor'].includes(caller.role);
+    if (!isSelf && !canInspectAny) {
+      return res.status(403).json({
+        error: 'Forbidden: Only the account owner or authorized SecOps/Admin personnel may view detailed user records.'
+      });
     }
     return res.json({ success: true, user: userRepository.sanitize(user) });
   },
@@ -139,6 +152,13 @@ export const userController = {
       return res.status(500).json({ error: `Failed to persist rejection status for user '${user.username}'.` });
     }
 
+    sessionRepository.revoke({
+      userId: user.id,
+      username: user.username,
+      revokedBy: caller,
+      reason: reason || 'Account rejected by SecOps Administrator'
+    });
+
     userRepository.recordAdminApproval({
       id: `appr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
       request_type: 'USER_CLEARANCE_REJECTION',
@@ -192,6 +212,24 @@ export const userController = {
       base_risk_score,
       department
     });
+
+    if (status === 'SUSPENDED' || status === 'REJECTED') {
+      sessionRepository.revoke({
+        userId: user.id,
+        username: user.username,
+        revokedBy: req.user?.username || 'secops_admin',
+        reason: `Account status changed to ${status}`
+      });
+      auditRepository.record({
+        username: req.user?.username || 'secops_admin',
+        requested_function: `/api/system/users/${user.id}/status`,
+        calculated_risk: status === 'SUSPENDED' ? 60 : 40,
+        status: 'ALLOWED',
+        reason: `[USER STATUS ${status}] Principal [${user.username}] set to ${status} and all active sessions revoked.`,
+        verification_latency_ms: 0.6,
+        event_type: status === 'SUSPENDED' ? 'USER_SUSPENDED' : 'USER_REJECTED'
+      });
+    }
 
     return res.json({ success: true, user: updated ? userRepository.sanitize(updated) : null });
   },

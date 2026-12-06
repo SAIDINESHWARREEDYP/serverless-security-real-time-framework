@@ -28,6 +28,7 @@ export function errorHandlerMiddleware(err: any, req: Request, res: Response, ne
     event_type: 'SECURITY_EXCEPTION_FAIL_CLOSED'
   });
 
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
   return res.status(403).json({
     type: 'https://serverless-securityverification.ai.studio/errors/SECURITY_VERIFICATION_EXCEPTION',
     title: 'Fail-Closed Security Intercept',
