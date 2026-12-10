@@ -162,7 +162,7 @@ function signHs256Jwt(header: Record<string, any>, payload: Record<string, any>,
 }
 
 async function runTests() {
-  console.log('\n=== RUNNING PRODUCTION INCIDENT REPAIR REGRESSION SUITE (12 TESTS / INCIDENTS A-F) ===\n');
+  console.log('\n=== RUNNING PRODUCTION INCIDENT REPAIR REGRESSION SUITE (15 TESTS / INCIDENTS A-F, CROSS-WORKER DO & MARKOV RULES) ===\n');
 
   const watchedEnvKeys = [
     'EMAIL_FROM',

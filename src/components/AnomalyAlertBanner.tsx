@@ -14,8 +14,151 @@ import {
   UserX,
   ArrowRight
 } from 'lucide-react';
-import { AnomalyAlert } from '../types.ts';
+import { AnomalyAlert, SecurityAuditLog } from '../types.ts';
 import { useTheme } from '../context/ThemeContext.tsx';
+
+export interface DerivedBlockedAlertMetadata {
+  httpStatus: number;
+  mitigation: string;
+}
+
+/**
+ * Derives an accurate HTTP status and mitigation description from the actual
+ * audit event metadata (`event_type`, `reason`, `calculated_risk`) without
+ * falsely claiming a Cloudflare edge block when none occurred.
+ */
+export function deriveBlockedAlertMetadata(log: Pick<SecurityAuditLog, 'event_type' | 'reason' | 'calculated_risk'>): DerivedBlockedAlertMetadata {
+  const eventType = String(log.event_type || '').trim().toUpperCase();
+  const reason = String(log.reason || '');
+  const lowerReason = reason.toLowerCase();
+  const riskPct = Math.round(Number(log.calculated_risk || 0));
+
+  // Only attribute to Cloudflare / Edge perimeter if explicit edge evidence is present
+  if (
+    eventType.startsWith('CLOUDFLARE_ACCESS') ||
+    lowerReason.includes('cloudflare access') ||
+    lowerReason.includes('cf-access')
+  ) {
+    return {
+      httpStatus: 403,
+      mitigation: `HTTP 403 (${eventType || 'CLOUDFLARE_ACCESS'}) — Cloudflare Access Edge Policy Rejected Request`
+    };
+  }
+
+  if (
+    eventType === 'ADMIN_PERIMETER_HOST_MISMATCH' ||
+    eventType === 'EDGE_IP_TEMP_BLOCKED' ||
+    eventType === 'HONEYPOT_TRAP' ||
+    lowerReason.includes('cloudflare edge')
+  ) {
+    return {
+      httpStatus: 403,
+      mitigation: `HTTP 403 (${eventType || 'EDGE_PERIMETER'}) — Edge Perimeter Control Blocked Request`
+    };
+  }
+
+  // Local authentication & session lifecycle rejections (HTTP 401)
+  if (
+    eventType === 'SESSION_MISSING' ||
+    lowerReason.includes('[session missing]') ||
+    lowerReason.includes('no active session found')
+  ) {
+    return {
+      httpStatus: 401,
+      mitigation: 'HTTP 401 (SESSION_MISSING) — Local Auth Gate Rejected Token Without Active Session'
+    };
+  }
+
+  if (
+    eventType === 'SESSION_REVOKED' ||
+    lowerReason.includes('[session revoked]') ||
+    lowerReason.includes('admin_session_epoch_invalidated') ||
+    lowerReason.includes('admin_session_revoked')
+  ) {
+    return {
+      httpStatus: 401,
+      mitigation: 'HTTP 401 (SESSION_REVOKED) — Session Revoked or Epoch Invalidated'
+    };
+  }
+
+  if (eventType === 'SESSION_EXPIRED' || lowerReason.includes('[session expired]')) {
+    return {
+      httpStatus: 401,
+      mitigation: 'HTTP 401 (SESSION_EXPIRED) — Expired Session Rejected'
+    };
+  }
+
+  if (
+    eventType === 'TOKEN_INVALID' ||
+    eventType === 'AUTHENTICATION_FAILURE' ||
+    eventType === 'LOGIN_FAILURE' ||
+    eventType === 'INVALID_CREDENTIALS' ||
+    lowerReason.includes('cryptographic token verification failed') ||
+    lowerReason.includes('missing bearer') ||
+    lowerReason.includes('incorrect password')
+  ) {
+    return {
+      httpStatus: 401,
+      mitigation: `HTTP 401 (${eventType || 'AUTH_REJECTED'}) — Authentication Verification Rejected Request`
+    };
+  }
+
+  // Authorization, sequence, lockdown, and rate-limit blocks
+  if (
+    eventType === 'RBAC_VIOLATION' ||
+    lowerReason.includes('rbac') ||
+    lowerReason.includes('unauthorized role')
+  ) {
+    return {
+      httpStatus: 403,
+      mitigation: 'HTTP 403 (RBAC_VIOLATION) — Role or Permission Clearance Denied'
+    };
+  }
+
+  if (eventType === 'PERIMETER_LOCKDOWN' || lowerReason.includes('lockdown')) {
+    return {
+      httpStatus: 403,
+      mitigation: 'HTTP 403 (PERIMETER_LOCKDOWN) — Emergency Lockdown Policy Blocked Request'
+    };
+  }
+
+  if (eventType === 'IDENTITY_SPOOFING' || eventType === 'STATUS_NOT_APPROVED') {
+    return {
+      httpStatus: 403,
+      mitigation: `HTTP 403 (${eventType}) — Identity Clearance Gate Blocked Request`
+    };
+  }
+
+  if (
+    eventType === 'SEQUENCE_VIOLATION' ||
+    lowerReason.includes('abnormal invocation order') ||
+    lowerReason.includes('sequence')
+  ) {
+    return {
+      httpStatus: 403,
+      mitigation: 'HTTP 403 (SEQUENCE_VIOLATION) — Markov Execution Sequence Blocked'
+    };
+  }
+
+  if (eventType === 'ABNORMAL_REQUEST_RATE' || lowerReason.includes('rate limit')) {
+    return {
+      httpStatus: 429,
+      mitigation: 'HTTP 429 (ABNORMAL_REQUEST_RATE) — Rate Limit Policy Blocked Request'
+    };
+  }
+
+  if (eventType) {
+    return {
+      httpStatus: 403,
+      mitigation: `HTTP 403 (${eventType}) — Verification Policy Blocked (Risk ${riskPct}%)`
+    };
+  }
+
+  return {
+    httpStatus: 403,
+    mitigation: `HTTP 403 — Verification Policy Blocked Request (Risk ${riskPct}%)`
+  };
+}
 
 interface AnomalyAlertBannerProps {
   alerts: AnomalyAlert[];
@@ -120,7 +263,7 @@ export const AnomalyAlertBanner: React.FC<AnomalyAlertBannerProps> = ({
       {isExpanded && (
         <div className={`mt-4 pt-3 border-t space-y-3 ${isLight ? 'border-rose-200' : 'border-rose-500/20'}`}>
           <div className={`text-[11px] ${isLight ? 'text-slate-600' : 'text-slate-400'}`}>
-            Real-time heuristic evaluation intercepted anomalous behavior at edge firewall:
+            Real-time security verification recorded the following blocked events:
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">

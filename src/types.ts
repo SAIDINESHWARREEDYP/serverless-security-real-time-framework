@@ -118,6 +118,15 @@ export interface SecurityAuditLog {
   prev_hash?: string;
 }
 
+export type TelemetrySourceKind = 'LOCAL_EXPRESS_SQLITE' | 'CLOUDFLARE_WORKER' | 'SYNTHETIC_DEMO';
+
+export interface TelemetrySourceMetadata {
+  source: TelemetrySourceKind;
+  verified?: boolean;
+  label?: string;
+  endpoint?: string;
+}
+
 export interface RealtimeTelemetrySnapshot {
   connectionStatus: 'LIVE_STREAMING' | 'POLLING_FALLBACK' | 'RECONNECTING';
   uiConnectionStatus?: 'connected' | 'syncing' | 'reconnecting';

@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { userRepository } from '../repositories/user.repository.ts';
-import { sessionRepository } from '../repositories/session.repository.ts';
+import { sessionRepository, SessionPersistenceError } from '../repositories/session.repository.ts';
 import { auditRepository } from '../repositories/audit.repository.ts';
 import { policyRepository } from '../repositories/policy.repository.ts';
 import {
@@ -262,7 +262,14 @@ class AuthService {
     }
 
     // 6. Issue Cryptographically Signed JWT & Persistent Session in D1
-    return this.completeLoginSession(user, params.ipAddress, params.userAgent);
+    try {
+      return this.completeLoginSession(user, params.ipAddress, params.userAgent);
+    } catch {
+      return {
+        status: 'REJECTED',
+        error: 'Authentication session could not be established. Please try again.'
+      };
+    }
   }
 
   public async verifyMfa(params: {
@@ -728,19 +735,26 @@ class AuthService {
       recoveryCodesRemaining: number;
     };
     this.clearEnrollmentCacheForUser(okOutcome.user.id);
-    const sessionRes = this.completeLoginSession(okOutcome.user, ipAddress, userAgent);
-    return {
-      success: true,
-      token: sessionRes.token,
-      user: sessionRes.user,
-      mfaMethod: okOutcome.mfaMethod,
-      recoveryCodesRemaining: okOutcome.recoveryCodesRemaining
-    };
+    try {
+      const sessionRes = this.completeLoginSession(okOutcome.user, ipAddress, userAgent);
+      return {
+        success: true,
+        token: sessionRes.token,
+        user: sessionRes.user,
+        mfaMethod: okOutcome.mfaMethod,
+        recoveryCodesRemaining: okOutcome.recoveryCodesRemaining
+      };
+    } catch {
+      return {
+        success: false,
+        statusCode: 503,
+        errorCode: 'SESSION_PERSISTENCE_FAILED',
+        error: 'Authentication session could not be established. Please sign in again.'
+      };
+    }
   }
 
   public completeLoginSession(user: UserRecord, ipAddress?: string, userAgent?: string) {
-    userRepository.update(user.id, { last_login_at: new Date().toISOString() });
-
     // Issue genuine RFC 7519 HMAC-SHA256 Signed JWT
     const token = signJwt({
       sub: user.id,
@@ -750,16 +764,28 @@ class AuthService {
       expiresInSeconds: CONFIG.JWT_EXPIRY_SECONDS
     });
 
-    // Write persistent session record into D1 SQLite
-    sessionRepository.createSession({
-      userId: user.id,
-      username: user.username,
-      role: user.role,
-      token,
-      expiresInSeconds: CONFIG.JWT_EXPIRY_SECONDS,
-      ipAddress,
-      userAgent
-    });
+    // Atomically write persistent session records into SQLite; fail closed if persistence fails
+    try {
+      sessionRepository.createSession({
+        userId: user.id,
+        username: user.username,
+        role: user.role,
+        token,
+        expiresInSeconds: CONFIG.JWT_EXPIRY_SECONDS,
+        ipAddress,
+        userAgent
+      });
+    } catch (err: any) {
+      logger.error('SESSION_PERSISTENCE_FAILED', err?.message || 'Failed to persist session', {
+        userId: user.username
+      });
+      if (err instanceof SessionPersistenceError) {
+        throw err;
+      }
+      throw new SessionPersistenceError('Unable to persist authenticated session.');
+    }
+
+    userRepository.update(user.id, { last_login_at: new Date().toISOString() });
 
     return {
       status: 'AUTHENTICATED' as const,

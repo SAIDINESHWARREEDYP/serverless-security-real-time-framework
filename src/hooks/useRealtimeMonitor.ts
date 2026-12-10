@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { SecurityAuditLog } from '../types.ts';
-import { getActiveAuthToken, getAuthRequestHeaders } from '../utils/authTokenStore.ts';
+import { getActiveAuthToken, getAuthRequestHeaders, setActiveAuthToken } from '../utils/authTokenStore.ts';
 
 export type RealtimeConnectionStatus = 'LIVE_STREAMING' | 'POLLING_FALLBACK' | 'RECONNECTING';
 
@@ -58,7 +58,15 @@ export function formatReconnectCountdownLabel(
   return attempt && attempt > 1 ? `${base} (attempt ${attempt})` : base;
 }
 
+export interface AuthInvalidationInfo {
+  status: number;
+  errorCode?: string;
+  detail?: string;
+}
+
 interface RealtimeMonitorOptions {
+  isAuthenticated?: boolean;
+  onAuthInvalidated?: (info: AuthInvalidationInfo) => void;
   onNewLog?: (log: SecurityAuditLog) => void;
   onNewAlert?: (alert: any) => void;
   onIncidentUpdate?: (incident: any) => void;
@@ -73,6 +81,8 @@ interface RealtimeMonitorOptions {
 
 export function useRealtimeMonitor(options: RealtimeMonitorOptions = {}) {
   const {
+    isAuthenticated,
+    onAuthInvalidated,
     onNewLog,
     onNewAlert,
     onIncidentUpdate,
@@ -96,17 +106,31 @@ export function useRealtimeMonitor(options: RealtimeMonitorOptions = {}) {
     typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean' ? navigator.onLine : true
   );
 
+  const onAuthInvalidatedRef = useRef(onAuthInvalidated);
+  const isAuthenticatedRef = useRef(isAuthenticated);
+  const authInvalidatedTokenRef = useRef<string | null>(null);
+  const clearPollingRef = useRef<(() => void) | null>(null);
   const onNewLogRef = useRef(onNewLog);
   const onNewAlertRef = useRef(onNewAlert);
   const onIncidentUpdateRef = useRef(onIncidentUpdate);
   const onGovernanceUpdateRef = useRef(onGovernanceUpdate);
 
   useEffect(() => {
+    onAuthInvalidatedRef.current = onAuthInvalidated;
     onNewLogRef.current = onNewLog;
     onNewAlertRef.current = onNewAlert;
     onIncidentUpdateRef.current = onIncidentUpdate;
     onGovernanceUpdateRef.current = onGovernanceUpdate;
-  }, [onNewLog, onNewAlert, onIncidentUpdate, onGovernanceUpdate]);
+  }, [onAuthInvalidated, onNewLog, onNewAlert, onIncidentUpdate, onGovernanceUpdate]);
+
+  useEffect(() => {
+    isAuthenticatedRef.current = isAuthenticated;
+    if (isAuthenticated === false) {
+      clearPollingRef.current?.();
+    } else if (isAuthenticated === true) {
+      authInvalidatedTokenRef.current = null;
+    }
+  }, [isAuthenticated]);
 
   // Set of seen event IDs to prevent duplicate processing (bounded to prevent memory growth)
   const processedEventIdsRef = useRef<Set<string>>(new Set());
@@ -204,6 +228,7 @@ export function useRealtimeMonitor(options: RealtimeMonitorOptions = {}) {
         pollingTimerRef.current = null;
       }
     };
+    clearPollingRef.current = clearPolling;
 
     const clearCountdownTimer = () => {
       if (countdownTimerRef.current) {
@@ -225,14 +250,50 @@ export function useRealtimeMonitor(options: RealtimeMonitorOptions = {}) {
       clearCountdownTimer();
     };
 
+    const handleUnauthorizedPollResponse = async (res: Response, invalidToken: string) => {
+      authInvalidatedTokenRef.current = invalidToken;
+      clearPolling();
+      setActiveAuthToken(null);
+      const errBody = await res.json().catch(() => ({}));
+      if (!isCancelled) {
+        onAuthInvalidatedRef.current?.({
+          status: 401,
+          errorCode: typeof errBody?.errorCode === 'string' ? errBody.errorCode : undefined,
+          detail:
+            typeof errBody?.detail === 'string'
+              ? errBody.detail
+              : typeof errBody?.error === 'string'
+              ? errBody.error
+              : undefined
+        });
+      }
+    };
+
     const startPollingFallback = () => {
       if (isCancelled || pollingTimerRef.current) return;
       setConnectionStatus('POLLING_FALLBACK');
+      if (isAuthenticatedRef.current === false) {
+        return;
+      }
 
       const poll = async () => {
         try {
-          const activeToken = getActiveAuthToken();
-          const authHeaders = getAuthRequestHeaders({ Accept: 'application/json' });
+          if (isAuthenticatedRef.current === false) {
+            clearPolling();
+            return;
+          }
+
+          const rawToken = getActiveAuthToken();
+          const hasValidToken = Boolean(
+            rawToken &&
+              (!authInvalidatedTokenRef.current || authInvalidatedTokenRef.current !== rawToken)
+          );
+          const activeToken = hasValidToken ? rawToken : null;
+          if (rawToken && authInvalidatedTokenRef.current && authInvalidatedTokenRef.current !== rawToken) {
+            authInvalidatedTokenRef.current = null;
+          }
+
+          const authHeaders = activeToken ? getAuthRequestHeaders({ Accept: 'application/json' }) : undefined;
           const [healthRes, overviewRes] = await Promise.all([
             fetch('/api/system/health').catch(() => null),
             activeToken
@@ -247,12 +308,21 @@ export function useRealtimeMonitor(options: RealtimeMonitorOptions = {}) {
             }
           }
 
+          if (overviewRes && overviewRes.status === 401 && activeToken) {
+            await handleUnauthorizedPollResponse(overviewRes, activeToken);
+            return;
+          }
+
           let logs: SecurityAuditLog[] = [];
           if (overviewRes && overviewRes.ok && !isCancelled) {
             const ovData = await overviewRes.json();
             logs = Array.isArray(ovData?.logs) ? ovData.logs : [];
           } else if (overviewRes && overviewRes.status === 403 && activeToken && !isCancelled) {
             const scopedRes = await fetch('/api/v1/audit/logs?limit=25', { headers: authHeaders }).catch(() => null);
+            if (scopedRes && scopedRes.status === 401) {
+              await handleUnauthorizedPollResponse(scopedRes, activeToken);
+              return;
+            }
             if (scopedRes && scopedRes.ok) {
               const scopedData = await scopedRes.json();
               logs = Array.isArray(scopedData?.events)
@@ -286,7 +356,9 @@ export function useRealtimeMonitor(options: RealtimeMonitorOptions = {}) {
       };
 
       poll();
-      pollingTimerRef.current = setInterval(poll, pollingIntervalMs);
+      if (!pollingTimerRef.current && !(isAuthenticatedRef.current === false)) {
+        pollingTimerRef.current = setInterval(poll, pollingIntervalMs);
+      }
     };
 
     const scheduleReconnectWithBackoff = () => {
@@ -488,6 +560,7 @@ export function useRealtimeMonitor(options: RealtimeMonitorOptions = {}) {
     return () => {
       isCancelled = true;
       manualReconnectFnRef.current = null;
+      clearPollingRef.current = null;
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
         window.removeEventListener('online', handleOnline);
         window.removeEventListener('offline', handleOffline);

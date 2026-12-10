@@ -8,7 +8,7 @@ import { AuthModal, AuthModalTab } from './components/AuthModal.tsx';
 import { ThreatSummaryCard } from './components/ThreatSummaryCard.tsx';
 import { SystemHealthDashboard } from './components/SystemHealthDashboard.tsx';
 import { AdminCommandCenter } from './components/AdminCommandCenter.tsx';
-import { AnomalyAlertBanner } from './components/AnomalyAlertBanner.tsx';
+import { AnomalyAlertBanner, deriveBlockedAlertMetadata } from './components/AnomalyAlertBanner.tsx';
 import { GuestPortal } from './components/GuestPortal.tsx';
 import { ZeroTrustLoginGateway } from './components/ZeroTrustLoginGateway.tsx';
 import { AccessRestrictedCard } from './components/AccessRestrictedCard.tsx';
@@ -25,7 +25,7 @@ import { IncidentManagementConsole } from './components/IncidentManagementConsol
 import { ApiTestingConsole } from './components/ApiTestingConsole.tsx';
 import { SystemConfigSettingsModal } from './components/SystemConfigSettingsModal.tsx';
 import { HelpTechnicalDocsModal } from './components/HelpTechnicalDocsModal.tsx';
-import { useRealtimeMonitor } from './hooks/useRealtimeMonitor.ts';
+import { useRealtimeMonitor, AuthInvalidationInfo } from './hooks/useRealtimeMonitor.ts';
 import { useTheme } from './context/ThemeContext.tsx';
 import { getSectionMetaForTab } from './utils/sectionThemes.ts';
 import { getGmailAccessToken, normalizeAndValidateAuthEmailClient } from './utils/gmailMfaDelivery.ts';
@@ -33,6 +33,7 @@ import {
   User,
   FunctionRule,
   SecurityAuditLog,
+  TelemetrySourceMetadata,
   TerminalLogEntry,
   SystemOverview,
   AuthSession,
@@ -64,6 +65,18 @@ import {
 import { setActiveAuthToken, setActiveAdminSessionId, getActiveAuthToken, getAuthRequestHeaders } from './utils/authTokenStore.ts';
 import { parseApiJsonSafe } from './utils/safeApiJson.ts';
 import { KNOWN_SERVERLESS_FUNCTIONS, validateMarkovRuleInput } from './utils/markovRuleValidation.ts';
+
+const APP_DEV_TELEMETRY_SOURCE: TelemetrySourceMetadata = {
+  source: 'LOCAL_EXPRESS_SQLITE',
+  verified: true,
+  endpoint: '/api/v1/audit/logs'
+};
+
+const APP_OVERVIEW_TELEMETRY_SOURCE: TelemetrySourceMetadata = {
+  source: 'LOCAL_EXPRESS_SQLITE',
+  verified: true,
+  endpoint: '/api/system/overview'
+};
 
 export default function App() {
   const { theme } = useTheme();
@@ -114,6 +127,7 @@ export default function App() {
 
   // Authenticated session state - initialized to null so Zero-Trust Login Gateway is displayed first
   const [currentSession, setCurrentSession] = useState<AuthSession | null>(null);
+  const [sessionReauthNotice, setSessionReauthNotice] = useState<string | null>(null);
   const [emailVerifyBanner, setEmailVerifyBanner] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -192,11 +206,77 @@ export default function App() {
   const fetchOverviewRef = useRef<(() => void) | null>(null);
   const panicRevokeHandlerRef = useRef<((event: any) => void) | null>(null);
 
+  const addTerminalLog = useCallback((type: TerminalLogEntry['type'], text: string) => {
+    setTerminalLogs((prev) => [
+      ...prev.slice(-249),
+      {
+        id: typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `term_${Date.now()}_${prev.length}`,
+        timestamp: new Date().toLocaleTimeString(),
+        type,
+        text
+      }
+    ]);
+  }, []);
+
+  const formatSessionReauthNotice = useCallback((info: AuthInvalidationInfo): string => {
+    const code = String(info.errorCode || '').toUpperCase();
+    if (code === 'AUTH_SESSION_MISSING') {
+      return 'Your active session could not be verified on the server (AUTH_SESSION_MISSING). Background polling has been paused — please sign in again to establish a new session.';
+    }
+    if (
+      code === 'AUTH_SESSION_EXPIRED' ||
+      code === 'AUTH_TOKEN_EXPIRED' ||
+      code === 'ADMIN_SESSION_EXPIRED' ||
+      code === 'ADMIN_SESSION_IDLE_EXPIRED'
+    ) {
+      return 'Your authentication session has expired. Please sign in again to continue.';
+    }
+    if (
+      code === 'AUTH_TOKEN_REVOKED' ||
+      code === 'ADMIN_SESSION_REVOKED' ||
+      code === 'ADMIN_SESSION_EPOCH_INVALIDATED'
+    ) {
+      return 'Your session was revoked or invalidated by security policy. Please sign in again.';
+    }
+    return 'Your authentication session is no longer valid (HTTP 401). Background polling has stopped — please sign in again.';
+  }, []);
+
+  const handleAuthInvalidation = useCallback(
+    (info: AuthInvalidationInfo) => {
+      // Clear module-level token store synchronously before state updates so concurrent timers stop immediately
+      setActiveAuthToken(null);
+      setActiveAdminSessionId(null);
+      setIsRefreshing(false);
+      const notice = formatSessionReauthNotice(info);
+      setSessionReauthNotice(notice);
+
+      let transitioned = false;
+      setCurrentSession((prev) => {
+        if (prev !== null) {
+          transitioned = true;
+          return null;
+        }
+        return prev;
+      });
+
+      if (transitioned) {
+        addTerminalLog(
+          'alert',
+          `[SESSION INVALIDATED] HTTP ${info.status}${info.errorCode ? ` (${info.errorCode})` : ''} — Cleared local auth state and paused polling. Re-authentication required.`
+        );
+      }
+    },
+    [addTerminalLog, formatSessionReauthNotice]
+  );
+
   const realtime = useRealtimeMonitor({
+    isAuthenticated: Boolean(currentSession?.token),
+    onAuthInvalidated: handleAuthInvalidation,
     onNewLog: handleRealtimeNewLog,
     onGovernanceUpdate: useCallback((event: any) => {
       if (event?.type === 'ADMIN_PANIC_REVOKE') {
         panicRevokeHandlerRef.current?.(event);
+        return;
       }
       fetchOverviewRef.current?.();
     }, [])
@@ -257,10 +337,17 @@ export default function App() {
         if (!seen.has(key)) {
           seen.add(key);
 
-          const isRbac = log.reason.includes('RBAC Breach') || log.reason.includes('Unauthorized role');
-          const isSequence = log.reason.includes('Abnormal invocation order') || log.reason.includes('sequence');
+          const isRbac =
+            log.event_type === 'RBAC_VIOLATION' ||
+            log.reason.includes('RBAC Violation') ||
+            log.reason.includes('RBAC Breach') ||
+            log.reason.includes('Unauthorized role');
+          const isSequence =
+            log.event_type === 'SEQUENCE_VIOLATION' ||
+            log.reason.includes('Abnormal invocation order') ||
+            log.reason.includes('sequence');
           const isCriticalRisk = log.calculated_risk >= (policyConfig?.maxRiskThreshold ?? 75);
-          const isLockdown = log.reason.includes('LOCKDOWN');
+          const isLockdown = log.event_type === 'PERIMETER_LOCKDOWN' || log.reason.includes('LOCKDOWN');
 
           const alertType = isRbac
             ? 'PRIVILEGE_ESCALATION'
@@ -271,6 +358,7 @@ export default function App() {
             : 'BRUTE_FORCE_ATTEMPT';
 
           const severity = isCriticalRisk || isLockdown ? 'CRITICAL' : isRbac ? 'HIGH' : 'MEDIUM';
+          const derived = deriveBlockedAlertMetadata(log);
 
           alerts.push({
             id: `alert_${log.id}`,
@@ -281,7 +369,7 @@ export default function App() {
             endpoint: log.requested_function,
             riskScore: log.calculated_risk,
             message: log.reason,
-            mitigation: 'Cloudflare Edge Interceptor 403 Suspended',
+            mitigation: derived.mitigation,
             acknowledged: acknowledgedAlertIds.has(`alert_${log.id}`)
           });
         }
@@ -412,18 +500,6 @@ export default function App() {
     }
   };
 
-  const addTerminalLog = useCallback((type: TerminalLogEntry['type'], text: string) => {
-    setTerminalLogs((prev) => [
-      ...prev.slice(-249),
-      {
-        id: typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `term_${Date.now()}_${prev.length}`,
-        timestamp: new Date().toLocaleTimeString(),
-        type,
-        text
-      }
-    ]);
-  }, []);
-
   // Fetch system overview safely according to authenticated role (never hit protected overview anonymously)
   const fetchOverview = useCallback(async () => {
     const token = currentSession?.token || getActiveAuthToken();
@@ -443,6 +519,15 @@ export default function App() {
 
       if (isOpsRole) {
         const res = await fetch('/api/system/overview', { headers });
+        if (res.status === 401) {
+          const errData = await res.json().catch(() => ({}));
+          handleAuthInvalidation({
+            status: 401,
+            errorCode: typeof errData?.errorCode === 'string' ? errData.errorCode : undefined,
+            detail: typeof errData?.detail === 'string' ? errData.detail : typeof errData?.error === 'string' ? errData.error : undefined
+          });
+          return;
+        }
         if (res.ok) {
           const data: SystemOverview = await res.json();
           if (data && Array.isArray(data.users)) setUsers(data.users);
@@ -463,6 +548,20 @@ export default function App() {
           fetch('/api/system/rules', { headers }).catch(() => null),
           fetch('/api/v1/audit/logs?limit=100', { headers }).catch(() => null)
         ]);
+        const unauthorizedRes =
+          (policyRes && policyRes.status === 401 && policyRes) ||
+          (rulesRes && rulesRes.status === 401 && rulesRes) ||
+          (logsRes && logsRes.status === 401 && logsRes) ||
+          null;
+        if (unauthorizedRes) {
+          const errData = await unauthorizedRes.json().catch(() => ({}));
+          handleAuthInvalidation({
+            status: 401,
+            errorCode: typeof errData?.errorCode === 'string' ? errData.errorCode : undefined,
+            detail: typeof errData?.detail === 'string' ? errData.detail : typeof errData?.error === 'string' ? errData.error : undefined
+          });
+          return;
+        }
         if (policyRes && policyRes.ok) {
           const pol = await policyRes.json().catch(() => null);
           if (pol && typeof pol.maxRiskThreshold === 'number') setPolicyConfig(pol);
@@ -488,7 +587,7 @@ export default function App() {
     } finally {
       setIsRefreshing(false);
     }
-  }, [currentSession?.token, currentSession?.user]);
+  }, [currentSession?.token, currentSession?.user, handleAuthInvalidation]);
 
   useEffect(() => {
     fetchOverviewRef.current = fetchOverview;
@@ -497,24 +596,23 @@ export default function App() {
   useEffect(() => {
     panicRevokeHandlerRef.current = (event: any) => {
       const epoch = event?.data?.newEpoch;
-      setCurrentSession((prev) => {
-        if (!prev) return prev;
-        setActiveAdminSessionId(null);
-        setActiveAuthToken(null);
-        return null;
+      handleAuthInvalidation({
+        status: 401,
+        errorCode: 'ADMIN_SESSION_EPOCH_INVALIDATED',
+        detail: `Global revocation epoch bumped${epoch ? ` to #${epoch}` : ''}.`
       });
-      setIsAuthModalOpen(true);
-      addTerminalLog(
-        'alert',
-        `[PANIC REVOCATION] Global revocation epoch bumped${epoch ? ` to #${epoch}` : ''}. Active session terminated; please re-authenticate.`
-      );
     };
-  }, [addTerminalLog]);
+  }, [handleAuthInvalidation]);
 
   useEffect(() => {
+    if (!currentSession?.token) {
+      setIsRefreshing(false);
+      return;
+    }
+
     let isMounted = true;
     const executeFetch = async () => {
-      if (!isMounted) return;
+      if (!isMounted || !getActiveAuthToken()) return;
       await fetchOverview();
     };
 
@@ -524,7 +622,7 @@ export default function App() {
       isMounted = false;
       clearInterval(interval);
     };
-  }, [fetchOverview]);
+  }, [currentSession?.token, fetchOverview]);
 
   // Verify single-use ?verifyEmailToken=... link on initial mount without leaving token in URL history
   useEffect(() => {
@@ -646,16 +744,13 @@ export default function App() {
           String(pipelineData.error || pipelineData.detail || '').toLowerCase().includes('revoked') ||
           String(pipelineData.error || pipelineData.detail || '').toLowerCase().includes('epoch'));
 
-      if (isRevokedOrEpochInvalidated) {
-        addTerminalLog(
-          'alert',
-          `[SESSION REVOKED] ${pipelineData.error || 'Token or Admin session invalidated by revocation epoch. Terminating local session.'}`
-        );
-        setCurrentSession(null);
-        setActiveAdminSessionId(null);
-        setActiveAuthToken(null);
+      if (pipelineResponse.status === 401 || isRevokedOrEpochInvalidated) {
+        handleAuthInvalidation({
+          status: pipelineResponse.status,
+          errorCode: typeof pipelineData?.errorCode === 'string' ? pipelineData.errorCode : undefined,
+          detail: typeof pipelineData?.detail === 'string' ? pipelineData.detail : typeof pipelineData?.error === 'string' ? pipelineData.error : undefined
+        });
         setIsAuthModalOpen(true);
-        await fetchOverview();
         return;
       }
 
@@ -992,6 +1087,9 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    setActiveAuthToken(null);
+    setActiveAdminSessionId(null);
+    setSessionReauthNotice(null);
     setCurrentSession(null);
     addTerminalLog('alert', '[IAM GATEWAY] Principal signed out. All role-gated interfaces locked.');
   };
@@ -1014,6 +1112,7 @@ export default function App() {
     // Atomically synchronize auth token store & transition session state in React
     setActiveAuthToken(session.token);
     setActiveAdminSessionId(session.adminSessionId || null);
+    setSessionReauthNotice(null);
     setCurrentSession(session);
     setSelectedUser(session.user.username);
 
@@ -1249,6 +1348,30 @@ export default function App() {
           </div>
         )}
 
+        {sessionReauthNotice && !currentSession && (
+          <div
+            role="alert"
+            className={`p-3.5 rounded-2xl border flex items-start justify-between gap-3 text-xs shadow-lg ${
+              theme === 'light'
+                ? 'bg-amber-50 border-amber-300 text-amber-900'
+                : 'bg-amber-950/50 border-amber-500/40 text-amber-200'
+            }`}
+          >
+            <div className="flex items-start gap-2.5">
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+              <span className="font-medium leading-relaxed">{sessionReauthNotice}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSessionReauthNotice(null)}
+              aria-label="Dismiss session notice"
+              className="p-1 rounded hover:bg-black/10 cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
         {/* If no active session, show the Zero-Trust Login Gateway */}
         {!currentSession ? (
           <div className="py-4">
@@ -1370,6 +1493,7 @@ export default function App() {
                   logs={logs}
                   onFireFunction={handleDirectInvokeFromAdmin}
                   isFiring={isFiring}
+                  telemetrySource={APP_DEV_TELEMETRY_SOURCE}
                 />
               )
             )}
@@ -1381,6 +1505,8 @@ export default function App() {
                 userRole={currentSession.user.role}
                 policyConfig={policyConfig}
                 onApplyPolicyConfig={handleUpdatePolicyConfig}
+                auditLogs={logs}
+                telemetrySource={APP_OVERVIEW_TELEMETRY_SOURCE}
               />
             )}
 
@@ -2224,6 +2350,9 @@ export default function App() {
         users={users}
         currentSession={currentSession}
         onLoginSuccess={(session, isNewUser) => {
+          setActiveAuthToken(session.token);
+          setActiveAdminSessionId(session.adminSessionId || null);
+          setSessionReauthNotice(null);
           setCurrentSession(session);
           setSelectedUser(session.user.username);
           if (isNewUser) {
@@ -2236,6 +2365,9 @@ export default function App() {
           fetchOverview();
         }}
         onLogout={() => {
+          setActiveAuthToken(null);
+          setActiveAdminSessionId(null);
+          setSessionReauthNotice(null);
           setCurrentSession(null);
           addTerminalLog('alert', `[IAM] Active session terminated.`);
         }}

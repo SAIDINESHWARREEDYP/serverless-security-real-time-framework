@@ -2,6 +2,13 @@ import crypto from 'crypto';
 import type { SessionRecord, UserRoleType } from '../types/index.ts';
 import { db } from '../db.ts';
 
+export class SessionPersistenceError extends Error {
+  constructor(message = 'Session persistence failed.') {
+    super(message);
+    this.name = 'SessionPersistenceError';
+  }
+}
+
 class SessionRepository {
   public reset() {
     try {
@@ -38,43 +45,56 @@ class SessionRepository {
     const expiresAt = new Date(Date.now() + data.expiresInSeconds * 1000).toISOString();
     const revocationEpoch = this.getCurrentGlobalEpoch();
 
-    // 1. Insert into sessions table (Normalized D1 Schema)
     try {
-      db.prepare(
-        `INSERT OR REPLACE INTO sessions (
-          id, user_id, session_token, status, revocation_epoch, ip_address, user_agent, created_at, expires_at
-        ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?)`
-      ).bind(
-        id,
-        data.userId,
-        data.token,
-        revocationEpoch,
-        data.ipAddress || '127.0.0.1',
-        data.userAgent || 'Enterprise Security Client',
-        nowIso,
-        expiresAt
-      ).run();
-    } catch (e: any) {
-      console.warn('[D1 sessions insert note]', e?.message);
-    }
+      db.transaction(() => {
+        // 1. Insert into sessions table (Normalized D1 Schema)
+        const sRes = db
+          .prepare(
+            `INSERT OR REPLACE INTO sessions (
+              id, user_id, session_token, status, revocation_epoch, ip_address, user_agent, created_at, expires_at
+            ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            id,
+            data.userId,
+            data.token,
+            revocationEpoch,
+            data.ipAddress || '127.0.0.1',
+            data.userAgent || 'Enterprise Security Client',
+            nowIso,
+            expiresAt
+          )
+          .run();
 
-    // 2. Insert into active_sessions table (Edge Session Revocation Registry)
-    try {
-      db.prepare(
-        `INSERT OR REPLACE INTO active_sessions (
-          id, token, username, role, revocation_epoch, created_at, expires_at, revoked
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)`
-      ).bind(
-        id,
-        data.token,
-        data.username,
-        data.role,
-        revocationEpoch,
-        nowIso,
-        expiresAt
-      ).run();
+        if (!sRes.success || (sRes.changes || 0) < 1) {
+          throw new Error('sessions insert failed');
+        }
+
+        // 2. Insert into active_sessions table (Edge Session Revocation Registry)
+        const aRes = db
+          .prepare(
+            `INSERT OR REPLACE INTO active_sessions (
+              id, token, username, role, revocation_epoch, created_at, expires_at, revoked
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)`
+          )
+          .bind(
+            id,
+            data.token,
+            data.username,
+            data.role,
+            revocationEpoch,
+            nowIso,
+            expiresAt
+          )
+          .run();
+
+        if (!aRes.success || (aRes.changes || 0) < 1) {
+          throw new Error('active_sessions insert failed');
+        }
+      });
     } catch (e: any) {
-      console.warn('[D1 active_sessions insert note]', e?.message);
+      console.error('[SessionRepository] Atomic session persistence failed:', e?.message || 'unknown error');
+      throw new SessionPersistenceError('Unable to persist authenticated session.');
     }
 
     return {

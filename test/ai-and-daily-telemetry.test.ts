@@ -988,7 +988,13 @@ async function runTests() {
       });
       assert.ok(doc.getElementById('chart-7day-sessions-blocked'), '7-day chart must render in standalone daily tab view');
 
-      // Mount AICloudThreatShield and check real-time AI controls
+      // Mount AICloudThreatShield and check real-time AI controls + D3 Edge Perimeter visualization
+      const {
+        getShieldEasingFunction,
+        evaluateCubicBezierPoint,
+        buildPerimeterFlowNodes
+      } = await import('../src/components/AICloudThreatShield.tsx');
+
       await React.act(async () => {
         root.render(
           React.createElement(
@@ -997,7 +1003,31 @@ async function runTests() {
             React.createElement(AICloudThreatShield, {
               currentUsername: 'secops_admin',
               userRole: 'Admin',
-              policyConfig: { maxRiskThreshold: 75, sequenceViolationPenalty: 40, enforceStrictSequence: true }
+              policyConfig: { maxRiskThreshold: 75, sequenceViolationPenalty: 40, enforceStrictSequence: true },
+              auditLogs: [
+                {
+                  id: 101,
+                  timestamp: new Date().toISOString(),
+                  username: 'threat_actor',
+                  requested_function: '/api/purgeColdStorageBackups',
+                  calculated_risk: 95,
+                  status: 'BLOCKED',
+                  reason: 'RBAC Breach',
+                  verification_latency_ms: 1.5,
+                  event_type: 'RBAC_VIOLATION'
+                },
+                {
+                  id: 102,
+                  timestamp: new Date().toISOString(),
+                  username: 'secops_admin',
+                  requested_function: '/api/system/overview',
+                  calculated_risk: 5,
+                  status: 'ALLOWED',
+                  reason: 'Cleared',
+                  verification_latency_ms: 0.9,
+                  event_type: 'INVOCATION_ALLOWED'
+                }
+              ]
             })
           )
         );
@@ -1007,6 +1037,61 @@ async function runTests() {
       assert.ok(doc.getElementById('btn-ai-deep-inspect'), 'AICloudThreatShield must render Deep AI Semantic Analysis button');
       assert.ok(doc.getElementById('tab-ai-triage'), 'AICloudThreatShield must render Live AI Triage SSE tab');
       assert.ok(doc.getElementById('tab-ai-advisor'), 'AICloudThreatShield must render Zero-Trust AI Advisor tab');
+      assert.ok(
+        doc.getElementById('ai-cloud-threat-shield-svg'),
+        'AICloudThreatShield must render D3 edge perimeter SVG canvas'
+      );
+
+      // Verify D3 easing & transition physics functions
+      const adaptiveDeflect = getShieldEasingFunction('adaptive', 'deflect');
+      const elasticDeflect = getShieldEasingFunction('elasticImpact', 'deflect');
+      const polyTraverse = getShieldEasingFunction('polyOut', 'traverse');
+      const cubicIngress = getShieldEasingFunction('cubicInOut', 'ingress');
+      assert.strictEqual(cubicIngress(0), 0);
+      assert.strictEqual(cubicIngress(1), 1);
+      assert.ok(polyTraverse(0.5) > 0.5, 'PolyOut deceleration must front-load progress');
+      assert.ok(adaptiveDeflect(0.6) > 1, 'BackOut deflection must overshoot past 1.0 for recoil physics');
+      assert.ok(
+        Math.abs(elasticDeflect(0.35) - 0.35) > 0.1 && Math.abs(elasticDeflect(1) - 1) < 1e-6,
+        'ElasticOut impact easing must oscillate and settle at 1.0'
+      );
+
+      const [bx0, by0] = evaluateCubicBezierPoint([10, 20], [30, 40], [60, 80], [100, 120], 0);
+      const [bx1, by1] = evaluateCubicBezierPoint([10, 20], [30, 40], [60, 80], [100, 120], 1);
+      assert.deepStrictEqual([bx0, by0], [10, 20]);
+      assert.deepStrictEqual([bx1, by1], [100, 120]);
+
+      const mappedFlows = buildPerimeterFlowNodes(
+        [
+          {
+            id: 7,
+            timestamp: '2026-12-09T00:00:00Z',
+            username: 'edge_attacker',
+            requested_function: '/api/secrets',
+            calculated_risk: 92,
+            status: 'BLOCKED',
+            reason: 'Denied',
+            verification_latency_ms: 1.2,
+            event_type: 'RBAC_VIOLATION'
+          },
+          {
+            id: 8,
+            timestamp: '2026-12-09T00:00:01Z',
+            username: 'cloud_dev',
+            requested_function: 'getDashboardMetrics',
+            calculated_risk: 10,
+            status: 'ALLOWED',
+            reason: 'Allowed',
+            verification_latency_ms: 0.7,
+            event_type: 'INVOCATION_ALLOWED'
+          }
+        ],
+        [],
+        null,
+        'cloud_dev'
+      );
+      assert.strictEqual(mappedFlows[0].status, 'BLOCKED');
+      assert.strictEqual(mappedFlows[1].status, 'ALLOWED');
 
       await React.act(async () => {
         doc.getElementById('tab-ai-triage')?.click();
@@ -1024,7 +1109,7 @@ async function runTests() {
       });
       doc.body.removeChild(mountNode);
 
-      console.log('✔ PASS 4 (React UI Mount): Recharts 7-day Sessions & Blocked chart and Gemini AI Security controls mounted cleanly');
+      console.log('✔ PASS 4 (React UI Mount): Recharts 7-day Sessions & Blocked chart, D3 Threat Shield SVG + easing physics, and Gemini AI Security controls mounted cleanly');
       console.log('\nALL 7-DAY TELEMETRY, AI SECURITY & UI CHECKS PASSED!\n');
     } finally {
       workerDb.close();

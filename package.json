@@ -38,7 +38,7 @@
     "test:email-oauth-repair": "tsx test/email-governance-oauth-repair.test.ts",
     "test:closure": "tsx test/final-automation-and-closure.test.ts",
     "test:incident-repair": "tsx test/production-incident-repair.test.ts",
-    "test": "tsx test/auth-security.test.ts && tsx test/rbac-security.test.ts && tsx test/verification-pipeline.test.ts && tsx test/security-hardening.test.ts && tsx test/identity-credentials-workflow.test.ts && tsx test/migration-and-hardening.test.ts && tsx test/recovery-realtime-ui.test.ts && tsx test/final-verification-audit.test.ts && tsx test/ai-and-daily-telemetry.test.ts && tsx test/gmail-mfa-delivery.test.ts && tsx test/email-mfa-governance.test.ts && tsx test/admin-security-layer.test.ts && tsx test/security-hardening-v2.test.ts && tsx test/secret-scanning-and-bundle.test.ts && tsx test/gmail-server-oauth-and-ui.test.ts && tsx test/security-remediation-and-architecture-ui.test.ts && tsx test/email-governance-oauth-repair.test.ts && tsx test/final-automation-and-closure.test.ts && tsx test/production-incident-repair.test.ts"
+    "test": "tsx test/auth-security.test.ts && tsx test/rbac-security.test.ts && tsx test/verification-pipeline.test.ts && tsx test/security-hardening.test.ts && tsx test/identity-credentials-workflow.test.ts && tsx test/migration-and-hardening.test.ts && tsx test/recovery-realtime-ui.test.ts && tsx test/final-verification-audit.test.ts && tsx test/ai-and-daily-telemetry.test.ts && tsx test/gmail-mfa-delivery.test.ts && tsx test/email-mfa-governance.test.ts && tsx test/admin-security-layer.test.ts && tsx test/security-hardening-v2.test.ts && tsx test/secret-scanning-and-bundle.test.ts && tsx test/gmail-server-oauth-and-ui.test.ts && tsx test/security-remediation-and-architecture-ui.test.ts && tsx test/email-governance-oauth-repair.test.ts && tsx test/final-automation-and-closure.test.ts && tsx test/production-incident-repair.test.ts && tsx test/d3-threat-shield-repair.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",
@@ -62,6 +62,7 @@
     "recharts": "^3.10.1"
   },
   "devDependencies": {
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "autoprefixer": "^10.4.21",
     "esbuild": "^0.25.0",
@@ -69,6 +70,6 @@
     "tsx": "^4.21.0",
     "typescript": "~5.8.2",
     "vite": "^6.2.3",
-    "@types/express": "^4.17.21"
+    "wrangler": "^4.171.1"
   }
 }

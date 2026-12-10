@@ -20,12 +20,18 @@ import {
   Send
 } from 'lucide-react';
 import { motion } from 'motion/react';
-import { AuthSession, FunctionRule, SecurityAuditLog } from '../types.ts';
+import { AuthSession, FunctionRule, SecurityAuditLog, TelemetrySourceMetadata } from '../types.ts';
 import { AICloudThreatShield } from './AICloudThreatShield.tsx';
 import { useTheme } from '../context/ThemeContext.tsx';
 import { getAuthRequestHeaders } from '../utils/authTokenStore.ts';
 import { getGmailAccessToken } from '../utils/gmailMfaDelivery.ts';
 import { parseApiJsonSafe } from '../utils/safeApiJson.ts';
+
+const DEFAULT_LOCAL_TELEMETRY_SOURCE: TelemetrySourceMetadata = {
+  source: 'LOCAL_EXPRESS_SQLITE',
+  verified: true,
+  endpoint: '/api/v1/audit/logs'
+};
 
 interface DeveloperWorkbenchProps {
   currentSession: AuthSession;
@@ -34,6 +40,7 @@ interface DeveloperWorkbenchProps {
   onFireFunction: (functionName: string) => Promise<void>;
   isFiring?: boolean;
   onOpenArchitecture?: () => void;
+  telemetrySource?: TelemetrySourceMetadata;
 }
 
 export const DeveloperWorkbench: React.FC<DeveloperWorkbenchProps> = ({
@@ -42,7 +49,8 @@ export const DeveloperWorkbench: React.FC<DeveloperWorkbenchProps> = ({
   logs,
   onFireFunction,
   isFiring = false,
-  onOpenArchitecture
+  onOpenArchitecture,
+  telemetrySource = DEFAULT_LOCAL_TELEMETRY_SOURCE
 }) => {
   const { isLight } = useTheme();
   const [activeSubTab, setActiveSubTab] = useState<'sandbox' | 'aiShield' | 'tokenInspector'>('sandbox');
@@ -616,6 +624,8 @@ export const DeveloperWorkbench: React.FC<DeveloperWorkbenchProps> = ({
         <AICloudThreatShield
           currentUsername={currentSession.user.username}
           userRole={currentSession.user.role}
+          auditLogs={logs}
+          telemetrySource={telemetrySource}
         />
       )}
 
